@@ -17,7 +17,7 @@ export default function TurboCanvas({ view, boxW, boxH }) {
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="none">
       <View style={{ position: 'absolute', left: ox, top: oy, width: dw, height: dh, overflow: 'hidden' }}>
-        <Image source={{ uri: view.base.uri }} style={{ position: 'absolute', left: 0, top: 0, width: dw, height: dh }} resizeMode="stretch" fadeDuration={0} />
+        {!view.ov && <Image source={{ uri: view.base.uri }} style={{ position: 'absolute', left: 0, top: 0, width: dw, height: dh }} resizeMode="stretch" fadeDuration={0} />}
         {view.rects.map((r) => (
           // +0.6px hides hairline seams between neighbouring tiles at fractional scales
           <Rect key={r.id} uri={r.uri} left={r.x * sc} top={r.y * sc} width={r.w * sc + 0.6} height={r.h * sc + 0.6} />

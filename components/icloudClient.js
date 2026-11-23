@@ -124,7 +124,7 @@ export function newRoom() {
   return s;
 }
 
-export function useICloudRemote(activeRoom, enabled = true, turbo = false, video = false) {
+export function useICloudRemote(activeRoom, enabled = true, turbo = false, video = false, hybrid = false) {
   // activeRoom overrides cfg.room (e.g. 'WEB' for the browser tab) without changing the saved desktop room,
   // so Computer and Web are two tabs over the same container/creds — just different mailbox rooms.
   const activeRoomRef = useRef(activeRoom || null);
@@ -162,6 +162,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   const [turboInfo, setTurboInfo] = useState({ fps: 0, kbs: 0, rtt: 0, aliveAt: 0 });
   // ---- Video β (H.264 over CloudKit) state ----
   const videoRef = useRef(!!video);                        // current mode
+  const hybridRef = useRef(!!(video && hybrid));           // Hybrid = Video (motion) + Turbo stills painted over it (crisp text)
   const videoSinkRef = useRef(null);                       // VideoCanvas sets this: (obj)=>inject into the WebView
   const vidTokenRef = useRef(0);                           // bump to stop the running video loop
   const vidGenRef = useRef(-1);                            // current encoder generation (restarts on resync/quality change)
@@ -392,9 +393,11 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       if (changed) {
         const snap = snapshot(asmRef.current), sz = screenSzRef.current;
         setTurboView(snap);
-        const f = { jpeg: '', w: sz.w || snap.W, h: sz.h || snap.H, ts: lastTs, ack: lastAckRef.current, rxAt: Date.now(), kb: 0, turbo: true };
-        lastFrameObjRef.current = f;
-        setFrame(f);
+        if (!hybridRef.current) {                              // (in Hybrid the video owns the frame/status object)
+          const f = { jpeg: '', w: sz.w || snap.W, h: sz.h || snap.H, ts: lastTs, ack: lastAckRef.current, rxAt: Date.now(), kb: 0, turbo: true };
+          lastFrameObjRef.current = f;
+          setFrame(f);
+        }
         tStat.current.commits++;
         if (!liveRef.current) { liveRef.current = true; pushLog('ok', `turbo screen is live (${snap.W}×${snap.H}, ${hasNativeCK ? 'native' : 'web'})`); }
       }
@@ -603,9 +606,11 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     const kind = videoRef.current ? 'VIDEO' : turboRef.current ? 'TURBO' : 'classic';
     pushLog('info', `connecting · ${kind} · ${hasNativeCK ? 'native' : 'web'} · env ${c.env} · room ${c.room}`);
     if (videoRef.current) {
+      if (hybridRef.current) { sendCmd('turbo', { text: 'ov' }); sendCmd('tq', { text: String(c.turboQ || 0) }); }   // Hybrid: sharp-stills overlay first…
       sendCmd('video', { text: 'on' });                        // ask the PC for the H.264 encoder
       sendCmd('vq', { text: String(c.videoQ || 0) });
       startVideo();
+      if (hybridRef.current) { sendCmd('tr'); startTurbo(); }  // …and its reader beside the video one
     } else if (turboRef.current) {
       sendCmd('turbo', { text: 'on' });                        // ask the PC for the delta-tile engine
       sendCmd('tq', { text: String(c.turboQ || 0) });
@@ -627,7 +632,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       const c = cfgRef.current;
       if (!(hasNativeCK || c.webAuthToken)) return;
       if (videoRef.current) {                                   // keep the PC's "viewer active" flag warm (idempotent 'video on')
-        if (Date.now() - lastKeepRef.current > 12000) { lastKeepRef.current = Date.now(); sendCmd('video', { text: 'on' }); }
+        if (Date.now() - lastKeepRef.current > 12000) { lastKeepRef.current = Date.now(); sendCmd('video', { text: 'on' }); if (hybridRef.current) sendCmd('shot'); }
         return;
       }
       if (turboRef.current) {                                   // Turbo is silent on a still screen — only keep the PC's "viewer active" flag warm
@@ -648,6 +653,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     if (keepRef.current) { clearInterval(keepRef.current); keepRef.current = null; }
     stopTurbo(); stopVideo();
     if (videoRef.current) sendCmdRef.current('video', { text: 'off', room: activeRoomRef.current || cfgRef.current.room });   // stop the PC encoder promptly
+    if (hybridRef.current) sendCmdRef.current('turbo', { text: 'off', room: activeRoomRef.current || cfgRef.current.room });
     setConnected(false); setStatus(''); pushLog('info', 'disconnected');
   }, [pushLog, stopTurbo, stopVideo]);
 
@@ -676,9 +682,9 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   // Swap the reader (classic ⇄ Turbo ⇄ Video) on a live connection without dropping the link. (Declared AFTER
   // the room effect above so activeRoomRef is current when commands go out.)
   useEffect(() => {
-    const wasT = turboRef.current, wasV = videoRef.current;
-    turboRef.current = !!turbo; videoRef.current = !!video;
-    if (wasT === !!turbo && wasV === !!video) return;
+    const wasT = turboRef.current, wasV = videoRef.current, wasH = hybridRef.current;
+    turboRef.current = !!turbo; videoRef.current = !!video; hybridRef.current = !!(video && hybrid);
+    if (wasT === !!turbo && wasV === !!video && wasH === hybridRef.current) return;
     if (!connectedRef.current) return;
     // tear down whatever was running
     if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
@@ -686,10 +692,13 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     if (wasV && !video) sendCmdRef.current('video', { text: 'off', room: activeRoomRef.current || cfgRef.current.room });   // leaving video → stop the PC encoder
     bufRef.current = []; lastTsRef.current = 0; liveRef.current = false;
     setFrame(null); setStatus('switching…');
+    if (wasH && !hybridRef.current) sendCmdRef.current('turbo', { text: 'off', room: activeRoomRef.current || cfgRef.current.room });   // leaving Hybrid → stop the overlay engine
     if (video) {
+      if (hybridRef.current) { sendCmdRef.current('turbo', { text: 'ov' }); sendCmdRef.current('tq', { text: String(cfgRef.current.turboQ || 0) }); }
       sendCmdRef.current('video', { text: 'on' });
       sendCmdRef.current('vq', { text: String(cfgRef.current.videoQ || 0) });
       startVideo();
+      if (hybridRef.current) { sendCmdRef.current('tr'); startTurbo(); }
     } else if (turbo) {
       sendCmdRef.current('turbo', { text: 'on' });
       sendCmdRef.current('tq', { text: String(cfgRef.current.turboQ || 0) });
@@ -702,7 +711,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       pollRef.current = setInterval(() => pollFrameRef.current(), 700);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [turbo, video]);
+  }, [turbo, video, hybrid]);
 
   // Web mode: poll the PC browser's tab list (tabs-WEB record) so the app can show a tab strip.
   useEffect(() => {

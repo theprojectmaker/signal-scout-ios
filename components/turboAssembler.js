@@ -25,7 +25,7 @@ export function createAssembler() {
 export function ingest(a, msgs) {
   let added = 0;
   for (const m of msgs || []) {
-    if (!m || typeof m.n !== 'number' || !m.j) continue;
+    if (!m || typeof m.n !== 'number' || (!m.j && m.t !== 'x')) continue;
     if (m.s != null) {                                       // bridge run id: counters restart when the bridge restarts
       if (a.sid && m.s < a.sid) continue;                    // leftovers from an older run
       if (m.s !== a.sid) { a.sid = m.s; a.synced = false; a.nextN = 0; a.pending = new Map(); a.gapSince = 0; }   // newer run → start over (picture stays until its first preview)
@@ -72,8 +72,23 @@ export function sequence(a, now) {
 export function applyMsg(a, m) {
   if (m.t === 'b') {
     a.base = { uri: 'data:image/jpeg;base64,' + m.j, W: m.W, H: m.H, n: m.n };
+    a.ov = !!m.ov;                                           // Hybrid: the base is only a placeholder, the video is the picture
     a.rects = new Map(); a.owner = new Map();
     a.W = m.W; a.H = m.H; a.T = m.T || 128; a.rev++;
+    return true;
+  }
+  if (m.t === 'x' && a.base) {                               // Hybrid: these sharp tiles went out of date → let the video show there
+    if (m.all) { a.rects = new Map(); a.owner = new Map(); }
+    else {
+      const rs = m.rs || [];
+      for (const r of [...a.rects.values()]) {
+        if (rs.some((q) => r.x < q[0] + q[2] && r.x + r.w > q[0] && r.y < q[1] + q[3] && r.y + r.h > q[1])) {
+          a.rects.delete(r.id);
+          for (const t of r.tiles) if (a.owner.get(t) === r.id) a.owner.delete(t);
+        }
+      }
+    }
+    a.rev++;
     return true;
   }
   if (m.t === 'r' && a.base) {
@@ -113,5 +128,5 @@ function pruneRects(a) {
 
 export function snapshot(a) {
   pruneRects(a);
-  return { rev: a.rev, base: a.base, rects: [...a.rects.values()].sort((x, y) => x.id - y.id), W: a.W, H: a.H };
+  return { rev: a.rev, base: a.base, ov: !!a.ov, rects: [...a.rects.values()].sort((x, y) => x.id - y.id), W: a.W, H: a.H };
 }

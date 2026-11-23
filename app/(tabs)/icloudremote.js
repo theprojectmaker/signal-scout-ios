@@ -69,7 +69,7 @@ function Ico({ name, size = 20, color = '#fff', sw = 2 }) {
     </Svg>
   );
 }
-const MODE_ICON = { computer: 'monitor', turbo: 'bolt', video: 'film', web: 'globe' };
+const MODE_ICON = { computer: 'monitor', turbo: 'bolt', video: 'film', hybrid: 'bolt', web: 'globe' };
 const shortErr = (s) => String(s || '').replace(/^CloudKit \d+:\s*/, '').slice(0, 70);
 const MAX_ZOOM = 6;
 
@@ -82,9 +82,10 @@ export default function ICloudRemoteScreen() {
   // All three ride CloudKit. Computer and Turbo are the SAME room (your PC) read two different ways; Web is the
   // browser agent's room. Switching Computer <-> Turbo keeps the connection and just swaps the reader.
   const [webVideoOn, setWebVideoOn] = useState(false);   // Web mode: H.264 video player (option) vs default screenshots
-  const r = useICloudRemote(mode === 'web' ? 'WEB' : null, true, mode === 'turbo', mode === 'video' || (mode === 'web' && webVideoOn));
+  const r = useICloudRemote(mode === 'web' ? 'WEB' : null, true, mode === 'turbo', mode === 'video' || mode === 'hybrid' || (mode === 'web' && webVideoOn), mode === 'hybrid');
   const isTurbo = mode === 'turbo';
-  const isVideo = mode === 'video';
+  const isHybrid = mode === 'hybrid';                    // Video (smooth motion) + Turbo sharp stills painted over it
+  const isVideo = mode === 'video' || isHybrid;
   const webVid = mode === 'web' && webVideoOn;           // showing the H.264 player inside Web mode
   const usingVideo = isVideo || webVid;
   const [vidPlaying, setVidPlaying] = useState(false);
@@ -460,7 +461,7 @@ export default function ICloudRemoteScreen() {
 
   const videoLive = usingVideo && r.connected && vidPlaying;
   useEffect(() => { if (!usingVideo) setVidPlaying(false); }, [usingVideo]);
-  const title = mode === 'web' ? 'Web browser' : isVideo ? 'Video β' : isTurbo ? 'Turbo β' : (r.native ? 'iCloud Remote' : 'iCloud Remote · web');
+  const title = mode === 'web' ? 'Web browser' : isHybrid ? 'Hybrid β' : isVideo ? 'Video β' : isTurbo ? 'Turbo β' : (r.native ? 'iCloud Remote' : 'iCloud Remote · web');
   const sub = usingVideo
     ? (!r.connected ? 'not connected' : videoLive ? (stale ? `no link for ${frameAgeS}s — check the PC bridge` : `Live · video · ${r.videoInfo.kbs} KB/s`) : (errish ? 'can’t reach CloudKit' : 'starting video…'))
     : cachedOnly
@@ -471,7 +472,7 @@ export default function ICloudRemoteScreen() {
     ? (stale ? `frozen ${frameAgeS}s — check the PC bridge` : (frameAgeS <= 2 ? (fps >= 2 ? `Live · ${fps} fps` : 'Live') : `Live · ${frameAgeS}s`))
     : r.connected ? (errish ? 'can’t reach CloudKit' : 'waiting for your PC…') : 'not connected';
 
-  const modeLabel = { computer: 'Computer', turbo: 'Turbo', video: 'Video', web: 'Web' }[mode];
+  const modeLabel = { computer: 'Computer', turbo: 'Turbo', video: 'Video', hybrid: 'Hybrid', web: 'Web' }[mode];
 
   return (
     <View style={s.safe}>
@@ -484,6 +485,7 @@ export default function ICloudRemoteScreen() {
           <>
             <View style={[StyleSheet.absoluteFill, { transform: [{ translateX: off.x }, { translateY: off.y }, { scale: zoom }] }]} pointerEvents="none">
               <VideoCanvas sinkRef={r.videoSinkRef} onStat={onVidStat} />
+              {isHybrid && videoLive && r.turboView && r.turboView.base ? <TurboCanvas view={r.turboView} boxW={boxDim.w} boxH={boxDim.h} /> : null}
             </View>
             {!videoLive ? (
               <View style={s.center} pointerEvents="none">
@@ -663,7 +665,7 @@ export default function ICloudRemoteScreen() {
         <Pressable style={s.keysBackdrop} onPress={() => setModePickOpen(false)}>
           <Pressable style={s.keysCard} onPress={() => {}}>
             <View style={s.sheetHead}><Text style={s.sheetTitle}>Switch to</Text><Pressable onPress={() => setModePickOpen(false)} hitSlop={8}><Text style={s.sheetDone}>Done</Text></Pressable></View>
-            {[['computer', 'Computer', 'Classic frames'], ['turbo', 'Turbo', 'Delta tiles · sharp'], ['video', 'Video', 'H.264 · smooth'], ['web', 'Web', 'Browser on the PC']].map(([m, label, hint]) => (
+            {[['computer', 'Computer', 'Classic frames'], ['turbo', 'Turbo', 'Delta tiles · sharp'], ['video', 'Video', 'H.264 · smooth'], ['hybrid', 'Hybrid', 'Smooth video + crisp text'], ['web', 'Web', 'Browser on the PC']].map(([m, label, hint]) => (
               <Pressable key={m} style={s.modeRow} onPress={() => { setModePickOpen(false); setMode(m); }}>
                 <View style={[s.modeRowIcon, mode === m && { backgroundColor: t.blue }]}><Ico name={MODE_ICON[m]} size={18} color={mode === m ? '#fff' : t.label} /></View>
                 <View style={s.flex}>
