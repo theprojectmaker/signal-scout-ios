@@ -43,6 +43,15 @@ function LabIcon({ color }) {
     </Svg>
   );
 }
+function DocsIcon({ color }) {
+  return (
+    <Svg width={26} height={26} viewBox="0 0 24 24">
+      <Path d="M7 3h7l4 4v14H7z" fill="none" stroke={color} strokeWidth={1.8} strokeLinejoin="round" />
+      <Path d="M14 3v4h4" fill="none" stroke={color} strokeWidth={1.8} strokeLinejoin="round" />
+      <Path d="M9.5 12h6M9.5 15h6M9.5 18h3.5" stroke={color} strokeWidth={1.6} strokeLinecap="round" />
+    </Svg>
+  );
+}
 
 export default function TabsLayout() {
   const dark = useColorScheme() === 'dark';
@@ -60,6 +69,7 @@ export default function TabsLayout() {
       }}
     >
       <Tabs.Screen name="icloudremote" options={{ title: 'Remote', tabBarIcon: ({ color }) => <RemoteIcon color={color} /> }} />
+      <Tabs.Screen name="docs" options={{ title: 'Docs', tabBarIcon: ({ color }) => <DocsIcon color={color} /> }} />
       <Tabs.Screen name="index" options={{ title: 'Scout', tabBarIcon: ({ color }) => <ScoutIcon color={color} /> }} />
       <Tabs.Screen name="browser" options={{ title: 'Web', tabBarIcon: ({ color }) => <BrowserIcon color={color} /> }} />
       <Tabs.Screen name="probe" options={{ title: 'Lab', tabBarIcon: ({ color }) => <LabIcon color={color} /> }} />
