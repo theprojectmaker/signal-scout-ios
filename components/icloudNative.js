@@ -17,3 +17,18 @@ export async function nativeGet(names) {
   const s = await CloudKitRc.getRecords(names);
   try { return JSON.parse(s) || []; } catch (e) { return []; }
 }
+
+// Network diagnostic (2026-11-28): times a CKAsset write vs. a plain-string-field write of the SAME
+// payload, so you can tell — while standing on the restricted Wi-Fi — whether the ~100-220KB/s ceiling
+// is base64-field overhead (CKAsset would beat it) or the network throttling Apple traffic outright
+// (CKAsset will be no faster). Only present on a build that has the native functions (hasAssetTest).
+export const hasAssetTest = !!CloudKitRc
+  && typeof CloudKitRc.assetWriteTest === 'function'
+  && typeof CloudKitRc.stringWriteTest === 'function';
+
+export async function nativeAssetWriteTest(recordName, payloadB64) {
+  return CloudKitRc.assetWriteTest(recordName, payloadB64);   // → elapsed ms
+}
+export async function nativeStringWriteTest(recordName, payloadB64) {
+  return CloudKitRc.stringWriteTest(recordName, payloadB64);   // → elapsed ms
+}

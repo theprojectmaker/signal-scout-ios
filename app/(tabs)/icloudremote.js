@@ -11,6 +11,7 @@ import * as Clipboard from 'expo-clipboard';
 import * as Updates from 'expo-updates';
 import { useTheme } from '../../components/theme';
 import { useICloudRemote, newRoom } from '../../components/icloudClient';
+import { hasAssetTest, nativeAssetWriteTest, nativeStringWriteTest } from '../../components/icloudNative';
 import TurboCanvas from '../../components/TurboCanvas';
 import VideoCanvas from '../../components/VideoCanvas';
 
@@ -226,6 +227,36 @@ export default function ICloudRemoteScreen() {
     inflight.current++;
     Promise.resolve(sendRef.current(kind, extra)).finally(() => { inflight.current = Math.max(0, inflight.current - 1); });
   }, []);
+
+  // Network diagnostic (2026-11-28 relay-quality brief, Goal 2): run THIS from the restricted
+  // Wi-Fi. It times a CKAsset write against a plain-string-field write of the identical ~2MB
+  // payload — CloudKit's own transport, nothing added — so you can tell whether the current
+  // ~100-220KB/s ceiling is base64-field overhead (CKAsset noticeably faster → worth migrating
+  // frames/video to it) or the network throttling ALL Apple traffic regardless (CKAsset about the
+  // same → the ceiling is real and not beatable). Needs a build with the native test functions.
+  const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const runNetworkTest = useCallback(async () => {
+    if (!hasAssetTest) { showToast('This build is missing the network-test code — rebuild first', 'bad'); return; }
+    const BYTES = 2 * 1024 * 1024;
+    const chars = Math.ceil(BYTES / 3) * 4;   // base64: 4 chars encode 3 bytes
+    let s = '';
+    for (let i = 0; i < chars; i++) s += BASE64_CHARS[(Math.random() * 64) | 0];
+    while (s.length % 4) s += '=';
+    showToast('Running network test (~2MB each way)…', 'wait');
+    // fixed names, overwritten every run (same forceReplace-by-name design as everything else here) —
+    // this never grows CloudKit storage no matter how many times you run it
+    try {
+      const assetMs = await nativeAssetWriteTest('nettest-asset', s);
+      const strMs = await nativeStringWriteTest('nettest-string', s);
+      const kbs = (ms) => Math.round((BYTES / 1024) / (ms / 1000));
+      const msg = `CKAsset: ${Math.round(assetMs)}ms (${kbs(assetMs)} KB/s) · String field: ${Math.round(strMs)}ms (${kbs(strMs)} KB/s)`;
+      showToast(msg, 'ok');
+      r.pushLog && r.pushLog('ok', 'network test — ' + msg);
+    } catch (e) {
+      showToast('Network test failed: ' + (e.message || e), 'bad');
+      r.pushLog && r.pushLog('error', 'network test failed: ' + (e.message || e));
+    }
+  }, [showToast, r]);
 
   // settle tickets against the PC's receipts, time out the silent ones, clear the faded ones
   const settle = useCallback(() => {
@@ -698,6 +729,11 @@ export default function ICloudRemoteScreen() {
                 </>
               ) : (
                 <>
+                  <MenuItem s={s} label="Undo" onPress={doMenu(() => fire('key', { text: 'Undo' }, null, { label: 'Undo' }))} />
+                  <MenuItem s={s} label="Redo" onPress={doMenu(() => fire('key', { text: 'Redo' }, null, { label: 'Redo' }))} />
+                  <MenuItem s={s} label="Copy" onPress={doMenu(() => fire('key', { text: 'Copy' }, null, { label: 'Copy' }))} />
+                  <MenuItem s={s} label="Paste" onPress={doMenu(() => fire('key', { text: 'Paste' }, null, { label: 'Paste' }))} />
+                  <MenuItem s={s} label="Select all" onPress={doMenu(() => fire('key', { text: 'SelectAll' }, null, { label: 'Select all' }))} />
                   <MenuItem s={s} label="Screens…" onPress={doMenu(() => setScreenPickOpen(true))} />
                   {isVideo
                     ? <MenuItem s={s} label="Restart video" onPress={doMenu(() => fire('vr', {}, null, { label: 'Restart video' }))} />
@@ -725,6 +761,7 @@ export default function ICloudRemoteScreen() {
               {r.connected && !r.signedIn ? <MenuItem s={s} label="Sign in to control" onPress={doMenu(r.beginSignIn)} /> : null}
               <MenuItem s={s} label="Live Remote (faster, normal Wi-Fi)" onPress={doMenu(() => router.push('/remote'))} />
               <MenuItem s={s} label="Error log" onPress={doMenu(() => setLogOpen(true))} />
+              <MenuItem s={s} label="Network test (CKAsset vs string)" onPress={doMenu(runNetworkTest)} />
               <MenuItem s={s} label="Settings" onPress={doMenu(() => setSetupOpen(true))} />
               {r.connected
                 ? <MenuItem s={s} label="Disconnect" danger last onPress={doMenu(r.disconnect)} />

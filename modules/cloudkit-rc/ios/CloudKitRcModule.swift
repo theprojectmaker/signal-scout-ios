@@ -130,6 +130,49 @@ public class CloudKitRcModule: Module {
       self.container.publicCloudDatabase.add(op)
     }
 
+    // ---- network diagnostic (Goal 2 of the 2026-11-28 relay-quality brief): is the ~100-220KB/s
+    // ceiling CKAsset-field overhead (beatable) or the restricted Wi-Fi throttling ALL Apple traffic
+    // (not beatable)? CKAsset is CDN-backed and handled entirely by the CloudKit framework itself on
+    // native iOS (no manual upload-URL dance like the web/REST API needs) — so this is a fair, direct
+    // comparison to the base64-in-a-string-field approach every other record in this app already uses.
+    // payloadB64 is written to a throwaway temp file so CKAsset can reference it; deleted right after.
+    AsyncFunction("assetWriteTest") { (recordName: String, payloadB64: String, promise: Promise) in
+      guard let data = Data(base64Encoded: payloadB64) else { promise.reject("ERR_CK_B64", "bad base64"); return }
+      let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".bin")
+      do { try data.write(to: tmp) } catch { promise.reject("ERR_CK_TMP", error.localizedDescription); return }
+      let record = CKRecord(recordType: "NetTest", recordID: CKRecord.ID(recordName: recordName))
+      record["asset"] = CKAsset(fileURL: tmp)
+      record["bytes"] = NSNumber(value: data.count)
+      let t0 = Date()
+      let op = CKModifyRecordsOperation(recordsToSave: [record], recordIDsToDelete: nil)
+      op.savePolicy = .allKeys
+      op.modifyRecordsResultBlock = { result in
+        try? FileManager.default.removeItem(at: tmp)
+        switch result {
+        case .success: promise.resolve(Date().timeIntervalSince(t0) * 1000)   // elapsed ms
+        case .failure(let error): promise.reject("ERR_CK_ASSET_SAVE", error.localizedDescription)
+        }
+      }
+      self.container.publicCloudDatabase.add(op)
+    }
+
+    // the plain-string-field equivalent, same payload, for a direct side-by-side timing
+    AsyncFunction("stringWriteTest") { (recordName: String, payloadB64: String, promise: Promise) in
+      let record = CKRecord(recordType: "NetTest", recordID: CKRecord.ID(recordName: recordName))
+      record["jpeg"] = payloadB64 as NSString
+      record["bytes"] = NSNumber(value: payloadB64.count)
+      let t0 = Date()
+      let op = CKModifyRecordsOperation(recordsToSave: [record], recordIDsToDelete: nil)
+      op.savePolicy = .allKeys
+      op.modifyRecordsResultBlock = { result in
+        switch result {
+        case .success: promise.resolve(Date().timeIntervalSince(t0) * 1000)
+        case .failure(let error): promise.reject("ERR_CK_STR_SAVE", error.localizedDescription)
+        }
+      }
+      self.container.publicCloudDatabase.add(op)
+    }
+
     AsyncFunction("deleteRecord") { (recordName: String, promise: Promise) in
       self.container.publicCloudDatabase.delete(withRecordID: CKRecord.ID(recordName: recordName)) { _, error in
         if let error = error { promise.reject("ERR_CK_DELETE", error.localizedDescription) }
