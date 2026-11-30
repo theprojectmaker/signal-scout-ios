@@ -182,6 +182,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   // polls a tiny "hqflag-<ROOM>" record in THIS container for on/off/quality/view — there's no RCCmd
   // ring on container 2 at all, so writing that flag IS the on/off command.
   const superRef = useRef(!!superVideo);
+  const superHbRef = useRef(null);                         // heartbeat timer: refreshes the on-flag so the PC's dead-man switch stays fed
   const superSinkRef = useRef(null);
   const superTokenRef = useRef(0);
   const superGenRef = useRef(-1);
@@ -638,10 +639,13 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     if (superVideo) {
       superGenRef.current = -1; superChunksRef.current = new Map(); superNextRef.current = 0;
       sendSuperFlag(true, 0, 'full');
+      clearInterval(superHbRef.current);
+      superHbRef.current = setInterval(() => { if (superRef.current) sendSuperFlag(true, 0, 'full', false); }, 5000);   // keep the PC's dead-man switch fed while Super is open
       startSuper();
     } else {
+      clearInterval(superHbRef.current);
       stopSuper();
-      sendSuperFlag(false);
+      sendSuperFlag(false); sendSuperFlag(false);   // twice — a dropped off-write on the flaky link would otherwise leave Super streaming (the heartbeat stopping is the backstop)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [superVideo]);
@@ -783,7 +787,8 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     stopTurbo(); stopVideo();
     if (videoRef.current) sendCmdRef.current('video', { text: 'off', room: activeRoomRef.current || cfgRef.current.room });   // stop the PC encoder promptly
     if (hybridRef.current) sendCmdRef.current('turbo', { text: 'off', room: activeRoomRef.current || cfgRef.current.room });
-    if (superRef.current) { stopSuper(); sendSuperFlag(false); superRef.current = false; }
+    clearInterval(superHbRef.current);
+    if (superRef.current) { stopSuper(); sendSuperFlag(false); sendSuperFlag(false); superRef.current = false; }
     setConnected(false); setStatus(''); pushLog('info', 'disconnected');
   }, [pushLog, stopTurbo, stopVideo, stopSuper, sendSuperFlag]);
 
