@@ -179,7 +179,12 @@ export default function DocsScreen() {
         onLayout={(e) => { box.current = { w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height }; }}
         {...pan.panHandlers}
       >
-        {r.frame && r.frame.jpeg ? (
+        {/* r.frame.cached is the hook's global "last screen, any room" cache (shared with the Remote
+            tab's Computer mode) used so reopening the app shows something instantly. It is almost
+            certainly a screenshot of the PC's desktop, not this room's browser, so it's ignored here -
+            otherwise this tab could sit showing a stale, unrelated (even solid-black/sleeping-screen)
+            picture forever if browser-agent.js has never been started for room WEB. */}
+        {r.frame && r.frame.jpeg && !r.frame.cached ? (
           <View style={StyleSheet.absoluteFill} pointerEvents="none">
             <Image
               source={{ uri: `data:image/jpeg;base64,${r.frame.jpeg}` }}
