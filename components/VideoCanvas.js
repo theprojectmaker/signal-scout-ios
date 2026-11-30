@@ -41,10 +41,13 @@ function pump(){
   try{ if(V.buffered.length){ var end=V.buffered.end(V.buffered.length-1); if(end-V.currentTime>2.0){ V.currentTime=end-0.4; } } }catch(e){}
   if(q.length){ var seg=q.shift(); try{ sb.appendBuffer(seg); }catch(e){ if(e.name==='QuotaExceededError'){ try{ var s=V.buffered.start(0); sb.remove(s, Math.max(s, V.currentTime-1)); }catch(_){}; q.unshift(seg);} else post({t:'err',m:'append '+e.message}); } }
 }
-// messages in from RN: {t:'init', g, d} resets the stream with a new init; {t:'seg', d} appends a media segment
+// messages in from RN: {t:'init', g, d} resets the stream with a new init (only on a REAL generation
+// change — the PC also re-publishes the same init every ~4s so a late-joining viewer can start cold,
+// and re-appending that into an already-playing decoder was resetting MSE's pipeline every time,
+// which is the "blacks out every few seconds" bug); {t:'seg', d} appends a media segment
 function onMsg(raw){
   var m; try{ m=JSON.parse(raw); }catch(e){ return; }
-  if(m.t==='init'){ if(m.g!==gen){ gen=m.g; reset(); } setTimeout(function(){ try{ if(sb&&!sb.updating) sb.appendBuffer(b2u(m.d)); else q.unshift(b2u(m.d)); }catch(e){ q.unshift(b2u(m.d)); } }, 30); }
+  if(m.t==='init'){ if(m.g!==gen){ gen=m.g; reset(); setTimeout(function(){ try{ if(sb&&!sb.updating) sb.appendBuffer(b2u(m.d)); else q.unshift(b2u(m.d)); }catch(e){ q.unshift(b2u(m.d)); } }, 30); } }
   else if(m.t==='seg'){ q.push(b2u(m.d)); if(q.length>30) q.splice(0,q.length-20); pump(); }
   else if(m.t==='play'){ V.play().catch(function(){}); }
 }

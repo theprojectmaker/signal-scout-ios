@@ -10,7 +10,7 @@ module.exports = ({ config }) => ({
     ...config.ios,
     entitlements: {
       ...(config.ios && config.ios.entitlements),
-      'com.apple.developer.icloud-container-identifiers': ['iCloud.com.solyapps.signalscout'],
+      'com.apple.developer.icloud-container-identifiers': ['iCloud.com.solyapps.signalscout', 'iCloud.com.solyapps.signalscout.video'],
       'com.apple.developer.icloud-services': ['CloudKit'],
     },
   },

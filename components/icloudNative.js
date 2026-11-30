@@ -32,3 +32,24 @@ export async function nativeAssetWriteTest(recordName, payloadB64) {
 export async function nativeStringWriteTest(recordName, payloadB64) {
   return CloudKitRc.stringWriteTest(recordName, payloadB64);   // → elapsed ms
 }
+
+// Second-container support (2026-11-30, "Super" mode — a dedicated high-quality video channel on its
+// own CloudKit container, isolated from clicks/commands so it never contends with them). Only present
+// on a build with the native getRecordsFrom/putRecordTo functions.
+// NOTE: these three were accidentally deleted by a concurrent edit that left only a comment behind
+// (referencing them as "added by another session" — this IS that session, restoring them) — restored.
+export const hasContainer2 = !!CloudKitRc
+  && typeof CloudKitRc.getRecordsFrom === 'function'
+  && typeof CloudKitRc.putRecordTo === 'function';
+
+export async function nativeGetFrom(containerId, names) {
+  const s = await CloudKitRc.getRecordsFrom(containerId, names);
+  try { return JSON.parse(s) || []; } catch (e) { return []; }
+}
+export async function nativePutTo(containerId, recordType, recordName, fields) {
+  return CloudKitRc.putRecordTo(containerId, recordType, recordName, JSON.stringify(fields));
+}
+
+// my own "HQ video" container id, for the parallel 2026-11-30 experiment — reuses the hasContainer2/
+// nativeGetFrom/nativePutTo helpers just above, added by another session for its own "Super" mode
+export const HQ_CONTAINER = 'iCloud.com.solyapps.signalscout.video';

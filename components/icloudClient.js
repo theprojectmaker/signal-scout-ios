@@ -14,7 +14,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const FRAME_CACHE = 'icloud_last_frame_v1';   // the last screen, so a reopen shows it instantly
 import Constants from 'expo-constants';
-import { hasNativeCK, nativePut, nativeGet } from './icloudNative';
+import { hasNativeCK, nativePut, nativeGet, hasContainer2, nativeGetFrom, nativePutTo, HQ_CONTAINER } from './icloudNative';
 import { createAssembler, ingest, sequence, applyMsg, snapshot, TURBO_SLOTS, turboIdxNames, turboPayName } from './turboAssembler';
 
 const RC = (Constants.expoConfig && Constants.expoConfig.extra && Constants.expoConfig.extra.rc) || {};
@@ -124,7 +124,7 @@ export function newRoom() {
   return s;
 }
 
-export function useICloudRemote(activeRoom, enabled = true, turbo = false, video = false, hybrid = false) {
+export function useICloudRemote(activeRoom, enabled = true, turbo = false, video = false, hybrid = false, superVideo = false) {
   // activeRoom overrides cfg.room (e.g. 'WEB' for the browser tab) without changing the saved desktop room,
   // so Computer and Web are two tabs over the same container/creds — just different mailbox rooms.
   const activeRoomRef = useRef(activeRoom || null);
@@ -173,6 +173,25 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   const vidStat = useRef({ segs: 0, bytes: 0, idxMs: [], aliveAt: 0, t0: Date.now() });
   const [videoInfo, setVideoInfo] = useState({ fps: 0, kbs: 0, rtt: 0, aliveAt: 0, playing: false });
   const [webTabs, setWebTabs] = useState({ tabs: [], active: 0 });   // the PC browser's open tabs (Web mode)
+
+  // ---- "Super" (2026-11-30): a SECOND, fully independent CloudKit container
+  // (iCloud.com.solyapps.signalscout.video) dedicated to one thing — a 1080p/15fps video channel that
+  // never shares a container, a connection, or a byte budget with clicks/commands/the other video
+  // modes. This never touches the container-1 mode-switch effect below: it's a parallel on/off that
+  // just shows a second video surface. The PC side (video-agent-hq.js) is a standalone process that
+  // polls a tiny "hqflag-<ROOM>" record in THIS container for on/off/quality/view — there's no RCCmd
+  // ring on container 2 at all, so writing that flag IS the on/off command.
+  const superRef = useRef(!!superVideo);
+  const superSinkRef = useRef(null);
+  const superTokenRef = useRef(0);
+  const superGenRef = useRef(-1);
+  const superChunksRef = useRef(new Map());
+  const superNextRef = useRef(0);
+  const superSlotTsRef = useRef(new Array(12).fill(0));
+  const superFetchRef = useRef(0);
+  const superStat = useRef({ segs: 0, bytes: 0, idxMs: [], aliveAt: 0, t0: Date.now() });
+  const [superInfo, setSuperInfo] = useState({ fps: 0, kbs: 0, rtt: 0, aliveAt: 0, playing: false });
+  const superVName = { idx: (room, k) => `vid-${room}-i${k}`, pay: (room, k) => `vid-${room}-p${k}`, init: (room) => `vid-${room}-init` };
 
   // ---- in-app event log (so a failure is diagnosable without a cable) ----
   const logRef = useRef([]);
@@ -517,6 +536,116 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   }, [videoIndexOnce, fail]);
   const stopVideo = useCallback(() => { vidTokenRef.current++; }, []);
 
+  // ---- Super: reads container 2's vid-<ROOM>-* records the SAME way Video β reads container 1's
+  // (identical init/segment shapes), just via nativeGetFrom(HQ_CONTAINER, ...) instead of the normal
+  // container-1 lookup, and writes the on/off/quality/view flag directly as the control signal.
+  const superIndexOnce = useCallback(async () => {
+    if (!hasContainer2) return;
+    const room = activeRoomRef.current || cfgRef.current.room;
+    const names = [...Array.from({ length: 12 }, (_, k) => superVName.idx(room, k)), superVName.init(room)];
+    const t0 = Date.now();
+    const recs = await nativeGetFrom(HQ_CONTAINER, names);
+    const ms = superStat.current.idxMs; ms.push(Date.now() - t0); if (ms.length > 8) ms.shift();
+    superStat.current.aliveAt = Date.now();
+    const want = [];
+    for (const r of recs) {
+      const f = (k) => (r[k] != null ? r[k] : undefined);
+      const jpeg = f('jpeg'); if (jpeg == null) continue;
+      if (r.recordName === superVName.init(room)) {
+        try {
+          const j = JSON.parse(jpeg);
+          if (j.g > superGenRef.current) {
+            superGenRef.current = j.g; superChunksRef.current = new Map(); superNextRef.current = 0;
+            if (superSinkRef.current) superSinkRef.current({ t: 'init', g: j.g, d: j.d });
+          }
+        } catch (e) {}
+        continue;
+      }
+      const k = Number(String(r.recordName).slice(String(r.recordName).lastIndexOf('-i') + 2));
+      if (!(k >= 0 && k < 12)) continue;
+      if (r.ts > superSlotTsRef.current[k]) want.push({ k, ts: r.ts });
+    }
+    if (want.length && superFetchRef.current < 2) {
+      superFetchRef.current++;
+      (async () => {
+        try {
+          const prs = await nativeGetFrom(HQ_CONTAINER, want.map((w) => superVName.pay(room, w.k)));
+          for (const r of prs) {
+            const k = Number(String(r.recordName).slice(String(r.recordName).lastIndexOf('-p') + 2));
+            let j; try { j = JSON.parse(r.jpeg); } catch (e) { continue; }
+            superSlotTsRef.current[k] = r.ts;
+            superStat.current.bytes += (j.d || '').length;
+            if (j.g !== superGenRef.current) continue;
+            let e = superChunksRef.current.get(j.s); if (!e) { e = { n: j.n, parts: new Map() }; superChunksRef.current.set(j.s, e); }
+            e.parts.set(j.k, j.d);
+          }
+          const chunks = superChunksRef.current;
+          for (;;) {
+            const cur = chunks.get(superNextRef.current);
+            if (cur && cur.parts.size === cur.n) {
+              let b64 = ''; for (let i = 0; i < cur.n; i++) b64 += cur.parts.get(i) || '';
+              if (superSinkRef.current) superSinkRef.current({ t: 'seg', d: b64 });
+              chunks.delete(superNextRef.current); superNextRef.current++; superStat.current.segs++;
+              continue;
+            }
+            let nextReady = -1;
+            for (const [s, e] of chunks) { if (s > superNextRef.current && e.parts.size === e.n && (nextReady < 0 || s < nextReady)) nextReady = s; }
+            if (nextReady >= 0 && chunks.size > 6) { for (const s of [...chunks.keys()]) if (s < nextReady) chunks.delete(s); superNextRef.current = nextReady; continue; }
+            break;
+          }
+        } catch (e) {}
+        finally { superFetchRef.current--; }
+      })();
+    }
+  }, []);
+
+  const superRestartRef = useRef(0);
+  const sendSuperFlag = useCallback((on, q, view, restart) => {
+    if (!hasContainer2) return;
+    const room = activeRoomRef.current || cfgRef.current.room;
+    const r = restart ? ++superRestartRef.current : superRestartRef.current;
+    nativePutTo(HQ_CONTAINER, 'RCFrame', `hqflag-${room}`, { room, seq: -1, ts: Date.now(), w: 0, h: 0, jpeg: JSON.stringify({ on, q: q || 0, view: view || 'full', restart: r }) }).catch(() => {});
+  }, []);
+
+  const startSuper = useCallback(() => {
+    const token = ++superTokenRef.current;
+    const alive = () => superTokenRef.current === token;
+    superStat.current = { segs: 0, bytes: 0, idxMs: [], aliveAt: 0, t0: Date.now() };
+    (async () => {
+      while (alive()) {
+        const t0 = Date.now();
+        try { await superIndexOnce(); } catch (e) {}
+        await new Promise((res) => setTimeout(res, Math.max(150, 300 - (Date.now() - t0))));
+      }
+    })();
+    const hud = () => {
+      if (!alive()) return;
+      const s = superStat.current, dt = Math.max(0.5, (Date.now() - s.t0) / 1000), ms = s.idxMs.slice().sort((a, b) => a - b);
+      setSuperInfo((v) => ({ ...v, fps: Math.round((s.segs / dt) * 10) / 10, kbs: Math.round(s.bytes / 1024 / dt), rtt: ms.length ? ms[ms.length >> 1] : 0, aliveAt: s.aliveAt }));
+      s.segs = 0; s.bytes = 0; s.t0 = Date.now();
+      setTimeout(hud, 1000);
+    };
+    hud();
+  }, [superIndexOnce]);
+  const stopSuper = useCallback(() => { superTokenRef.current++; }, []);
+
+  // Fully separate from the container-1 mode-switch effect below (Super doesn't touch classic/Turbo/
+  // Video/Hybrid at all — it's an independent second channel that just turns on or off).
+  useEffect(() => {
+    const was = superRef.current;
+    superRef.current = !!superVideo;
+    if (was === !!superVideo) return;
+    if (superVideo) {
+      superGenRef.current = -1; superChunksRef.current = new Map(); superNextRef.current = 0;
+      sendSuperFlag(true, 0, 'full');
+      startSuper();
+    } else {
+      stopSuper();
+      sendSuperFlag(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [superVideo]);
+
   useEffect(() => { pollFrameRef.current = pollFrame; }, [pollFrame]);
   useEffect(() => { connectedRef.current = connected; }, [connected]);
 
@@ -654,8 +783,9 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     stopTurbo(); stopVideo();
     if (videoRef.current) sendCmdRef.current('video', { text: 'off', room: activeRoomRef.current || cfgRef.current.room });   // stop the PC encoder promptly
     if (hybridRef.current) sendCmdRef.current('turbo', { text: 'off', room: activeRoomRef.current || cfgRef.current.room });
+    if (superRef.current) { stopSuper(); sendSuperFlag(false); superRef.current = false; }
     setConnected(false); setStatus(''); pushLog('info', 'disconnected');
-  }, [pushLog, stopTurbo, stopVideo]);
+  }, [pushLog, stopTurbo, stopVideo, stopSuper, sendSuperFlag]);
 
   // auto-connect on open when pre-configured AND this transport is active (enabled). When the user
   // switches to another transport (e.g. the Azure tab) this hook is disabled, so it disconnects and
@@ -733,7 +863,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   useEffect(() => () => {
     if (pollRef.current) clearInterval(pollRef.current);
     if (keepRef.current) clearInterval(keepRef.current);
-    turboTokenRef.current++; vidTokenRef.current++;
+    turboTokenRef.current++; vidTokenRef.current++; superTokenRef.current++;
   }, []);
 
   return {
@@ -741,6 +871,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     native: hasNativeCK, signedIn: hasNativeCK || !!cfg.webAuthToken,
     turbo: !!turbo, turboView, turboInfo,
     video: !!video, videoSinkRef, videoInfo, setVideoStat: setVideoInfo,
+    super: !!superVideo, superSinkRef, superInfo, hasSuper: hasContainer2, sendSuperFlag,
     webTabs, webCmd: (kind, text) => sendCmd(kind, { text, room: 'WEB' }),
     repaint: () => sendCmd(videoRef.current ? 'vr' : 'tr'),
     setCfg, connect, disconnect, sendCmd, requestShot: () => sendCmd('shot'),

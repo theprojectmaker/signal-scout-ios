@@ -5,6 +5,18 @@ public class CloudKitRcModule: Module {
   private let container = CKContainer(identifier: "iCloud.com.solyapps.signalscout")
   // schema numeric fields that are Int(64); everything else numeric (x/y/dx/dy) is Double.
   private let intKeys: Set<String> = ["seq", "ts", "w", "h"]
+  // Second container (2026-11-30, the 1080p/15fps video experiment) — cached by identifier so a
+  // bad/typo'd id can't silently create unlimited CKContainer instances. All the EXISTING functions
+  // above keep using `container` unchanged; only the two "...From"/"...To" functions below take an
+  // explicit container id, so nothing about the original command/frame path changes at all.
+  private var otherContainers: [String: CKContainer] = [:]
+  private func containerFor(_ id: String) -> CKContainer {
+    if id.isEmpty || id == "iCloud.com.solyapps.signalscout" { return container }
+    if let c = otherContainers[id] { return c }
+    let c = CKContainer(identifier: id)
+    otherContainers[id] = c
+    return c
+  }
 
   public func definition() -> ModuleDefinition {
     Name("CloudKitRc")
@@ -171,6 +183,57 @@ public class CloudKitRcModule: Module {
         }
       }
       self.container.publicCloudDatabase.add(op)
+    }
+
+    // ---- second-container variants (2026-11-30 video experiment) — same semantics as getRecords/
+    // putRecord above, just pointed at whichever container identifier is passed in, so the JS side
+    // can run a fully independent high-quality video channel without touching the main container.
+    AsyncFunction("getRecordsFrom") { (containerId: String, names: [String], promise: Promise) in
+      let ids = names.map { CKRecord.ID(recordName: $0) }
+      let op = CKFetchRecordsOperation(recordIDs: ids)
+      var results: [[String: Any]] = []
+      op.perRecordResultBlock = { (recordID, result) in
+        if case .success(let record) = result {
+          var m: [String: Any] = ["recordName": recordID.recordName]
+          for key in record.allKeys() {
+            if let s = record[key] as? String { m[key] = s }
+            else if let n = record[key] as? NSNumber { m[key] = n }
+          }
+          if let mod = record.modificationDate { m["_modified"] = mod.timeIntervalSince1970 * 1000 }
+          results.append(m)
+        }
+      }
+      op.fetchRecordsResultBlock = { result in
+        if case .failure(let error) = result {
+          let partial = (error as? CKError)?.code == .partialFailure
+          if !partial { promise.reject("ERR_CK_GET", error.localizedDescription); return }
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: results), let str = String(data: data, encoding: .utf8) { promise.resolve(str) }
+        else { promise.resolve("[]") }
+      }
+      self.containerFor(containerId).publicCloudDatabase.add(op)
+    }
+
+    AsyncFunction("putRecordTo") { (containerId: String, recordType: String, recordName: String, fieldsJSON: String, promise: Promise) in
+      guard let data = fieldsJSON.data(using: .utf8),
+            let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        promise.reject("ERR_CK_JSON", "bad fieldsJSON")
+        return
+      }
+      let record = CKRecord(recordType: recordType, recordID: CKRecord.ID(recordName: recordName))
+      for (key, value) in fields {
+        if let s = value as? String { record[key] = s as NSString }
+        else if let n = value as? NSNumber { record[key] = self.intKeys.contains(key) ? NSNumber(value: n.int64Value) : NSNumber(value: n.doubleValue) }
+      }
+      let op = CKModifyRecordsOperation(recordsToSave: [record], recordIDsToDelete: nil)
+      op.savePolicy = .allKeys
+      op.modifyRecordsResultBlock = { result in
+        switch result {
+        case .success: promise.resolve(recordName)
+        case .failure(let error): promise.reject("ERR_CK_PUT", error.localizedDescription)
+        }
+      }
+      self.containerFor(containerId).publicCloudDatabase.add(op)
     }
 
     AsyncFunction("deleteRecord") { (recordName: String, promise: Promise) in

@@ -70,7 +70,7 @@ function Ico({ name, size = 20, color = '#fff', sw = 2 }) {
     </Svg>
   );
 }
-const MODE_ICON = { computer: 'monitor', turbo: 'bolt', video: 'film', hybrid: 'bolt', web: 'globe' };
+const MODE_ICON = { computer: 'monitor', turbo: 'bolt', video: 'film', hybrid: 'bolt', super: 'film', web: 'globe' };
 const shortErr = (s) => String(s || '').replace(/^CloudKit \d+:\s*/, '').slice(0, 70);
 const MAX_ZOOM = 6;
 
@@ -83,12 +83,13 @@ export default function ICloudRemoteScreen() {
   // All three ride CloudKit. Computer and Turbo are the SAME room (your PC) read two different ways; Web is the
   // browser agent's room. Switching Computer <-> Turbo keeps the connection and just swaps the reader.
   const [webVideoOn, setWebVideoOn] = useState(false);   // Web mode: H.264 video player (option) vs default screenshots
-  const r = useICloudRemote(mode === 'web' ? 'WEB' : null, true, mode === 'turbo', mode === 'video' || mode === 'hybrid' || (mode === 'web' && webVideoOn), mode === 'hybrid');
+  const r = useICloudRemote(mode === 'web' ? 'WEB' : null, true, mode === 'turbo', mode === 'video' || mode === 'hybrid' || (mode === 'web' && webVideoOn), mode === 'hybrid', mode === 'super');
   const isTurbo = mode === 'turbo';
   const isHybrid = mode === 'hybrid';                    // Video (smooth motion) + Turbo sharp stills painted over it
+  const isSuper = mode === 'super';                      // a SECOND, isolated CloudKit container dedicated to 1080p/15fps
   const isVideo = mode === 'video' || isHybrid;
   const webVid = mode === 'web' && webVideoOn;           // showing the H.264 player inside Web mode
-  const usingVideo = isVideo || webVid;
+  const usingVideo = isVideo || webVid || isSuper;
   const [vidPlaying, setVidPlaying] = useState(false);
   const onVidStat = useCallback((m) => {
     if (m.t === 'playing') setVidPlaying(true);
@@ -473,9 +474,12 @@ export default function ICloudRemoteScreen() {
   // last screen while we reconnect. Only live frames get an age / stale check.
   const turboLive = isTurbo && !!(r.turboView && r.turboView.base);
   const cachedOnly = !!(r.frame && r.frame.cached) && !turboLive && !usingVideo;
+  // isSuper reads a fully separate container/channel, so it gets its own sink + info, never the main video's.
+  const activeVideoInfo = isSuper ? r.superInfo : r.videoInfo;
+  const activeVideoSinkRef = isSuper ? r.superSinkRef : r.videoSinkRef;
   // Turbo/Video are index-driven, so "age" there = how long since the PC's index last answered.
   const frameAgeS = usingVideo
-    ? (r.videoInfo && r.videoInfo.aliveAt ? Math.max(0, Math.round((Date.now() - r.videoInfo.aliveAt) / 1000)) : null)
+    ? (activeVideoInfo && activeVideoInfo.aliveAt ? Math.max(0, Math.round((Date.now() - activeVideoInfo.aliveAt) / 1000)) : null)
     : isTurbo
     ? (turboLive && r.turboInfo.aliveAt ? Math.max(0, Math.round((Date.now() - r.turboInfo.aliveAt) / 1000)) : null)
     : (r.frame && !cachedOnly ? Math.max(0, Math.round((Date.now() - (r.frame.rxAt || r.frame.ts)) / 1000)) : null);
@@ -484,6 +488,13 @@ export default function ICloudRemoteScreen() {
   const dotColor = errish ? t.red : live ? t.green : r.connected ? '#FF9F0A' : t.label3;
 
   const doMenu = (fn) => () => { setMenuOpen(false); setTimeout(fn, 60); };
+  // Super has no 'vr' command (no RCCmd ring on its container at all) — the flag's `restart` counter
+  // carries the same meaning: any new number tells the PC agent to force a fresh keyframe + re-sent init.
+  const restartSuper = useCallback(() => {
+    if (!r.sendSuperFlag) return;
+    r.sendSuperFlag(true, r.cfg.superQ || 0, 'full', true);
+    showToast('Restarting Super…', 'wait');
+  }, [r, showToast]);
   const sendType = (enter) => {
     if (typed) fire('type', { text: typed }, null, { label: 'Typing' });
     if (enter) fire('key', { text: 'ENTER' }, null, { label: 'Enter' });
@@ -492,9 +503,9 @@ export default function ICloudRemoteScreen() {
 
   const videoLive = usingVideo && r.connected && vidPlaying;
   useEffect(() => { if (!usingVideo) setVidPlaying(false); }, [usingVideo]);
-  const title = mode === 'web' ? 'Web browser' : isHybrid ? 'Hybrid β' : isVideo ? 'Video β' : isTurbo ? 'Turbo β' : (r.native ? 'iCloud Remote' : 'iCloud Remote · web');
+  const title = mode === 'web' ? 'Web browser' : isSuper ? 'Super' : isHybrid ? 'Hybrid β' : isVideo ? 'Video β' : isTurbo ? 'Turbo β' : (r.native ? 'iCloud Remote' : 'iCloud Remote · web');
   const sub = usingVideo
-    ? (!r.connected ? 'not connected' : videoLive ? (stale ? `no link for ${frameAgeS}s — check the PC bridge` : `Live · video · ${r.videoInfo.kbs} KB/s`) : (errish ? 'can’t reach CloudKit' : 'starting video…'))
+    ? (!r.connected ? 'not connected' : videoLive ? (stale ? `no link for ${frameAgeS}s — check the PC bridge` : `Live · video · ${activeVideoInfo.kbs} KB/s`) : (errish ? 'can’t reach CloudKit' : 'starting video…'))
     : cachedOnly
     ? (r.connected ? 'reconnecting…' : 'tap to resume')
     : (isTurbo && turboLive)
@@ -503,7 +514,7 @@ export default function ICloudRemoteScreen() {
     ? (stale ? `frozen ${frameAgeS}s — check the PC bridge` : (frameAgeS <= 2 ? (fps >= 2 ? `Live · ${fps} fps` : 'Live') : `Live · ${frameAgeS}s`))
     : r.connected ? (errish ? 'can’t reach CloudKit' : 'waiting for your PC…') : 'not connected';
 
-  const modeLabel = { computer: 'Computer', turbo: 'Turbo', video: 'Video', hybrid: 'Hybrid', web: 'Web' }[mode];
+  const modeLabel = { computer: 'Computer', turbo: 'Turbo', video: 'Video', hybrid: 'Hybrid', super: 'Super', web: 'Web' }[mode];
 
   return (
     <View style={s.safe}>
@@ -515,14 +526,14 @@ export default function ICloudRemoteScreen() {
         {usingVideo && r.connected ? (
           <>
             <View style={[StyleSheet.absoluteFill, { transform: [{ translateX: off.x }, { translateY: off.y }, { scale: zoom }] }]} pointerEvents="none">
-              <VideoCanvas sinkRef={r.videoSinkRef} onStat={onVidStat} />
+              <VideoCanvas sinkRef={activeVideoSinkRef} onStat={onVidStat} />
               {isHybrid && videoLive && r.turboView && r.turboView.base ? <TurboCanvas view={r.turboView} boxW={boxDim.w} boxH={boxDim.h} /> : null}
             </View>
             {!videoLive ? (
               <View style={s.center} pointerEvents="none">
                 <ActivityIndicator color="#8a8a8a" />
                 <Text style={s.emptyTitle}>Starting video…</Text>
-                <Text style={s.emptyHint}>{webVid ? 'Encoding the page as H.264. First picture takes a moment.' : 'Decoding the H.264 stream from your PC. First picture takes a moment.'}</Text>
+                <Text style={s.emptyHint}>{isSuper ? 'Trying for 1080p/15fps on its own dedicated channel. First picture takes a moment.' : webVid ? 'Encoding the page as H.264. First picture takes a moment.' : 'Decoding the H.264 stream from your PC. First picture takes a moment.'}</Text>
               </View>
             ) : null}
           </>
@@ -696,7 +707,7 @@ export default function ICloudRemoteScreen() {
         <Pressable style={s.keysBackdrop} onPress={() => setModePickOpen(false)}>
           <Pressable style={s.keysCard} onPress={() => {}}>
             <View style={s.sheetHead}><Text style={s.sheetTitle}>Switch to</Text><Pressable onPress={() => setModePickOpen(false)} hitSlop={8}><Text style={s.sheetDone}>Done</Text></Pressable></View>
-            {[['computer', 'Computer', 'Classic frames'], ['turbo', 'Turbo', 'Delta tiles · sharp'], ['video', 'Video', 'H.264 · smooth'], ['hybrid', 'Hybrid', 'Smooth video + crisp text'], ['web', 'Web', 'Browser on the PC']].map(([m, label, hint]) => (
+            {[['computer', 'Computer', 'Classic frames'], ['turbo', 'Turbo', 'Delta tiles · sharp'], ['video', 'Video', 'H.264 · smooth'], ['hybrid', 'Hybrid', 'Smooth video + crisp text'], ['super', 'Super', 'Own channel · trying for 1080p/15fps'], ['web', 'Web', 'Browser on the PC']].map(([m, label, hint]) => (
               <Pressable key={m} style={s.modeRow} onPress={() => { setModePickOpen(false); setMode(m); }}>
                 <View style={[s.modeRowIcon, mode === m && { backgroundColor: t.blue }]}><Ico name={MODE_ICON[m]} size={18} color={mode === m ? '#fff' : t.label} /></View>
                 <View style={s.flex}>
@@ -715,7 +726,7 @@ export default function ICloudRemoteScreen() {
         <Pressable style={s.menuBackdrop} onPress={() => setMenuOpen(false)}>
           <View style={[s.menuCard, { top: insets.top + 44, maxHeight: winH - insets.top - 110 }]}>
             <ScrollView bounces={false}>
-              <MenuItem s={s} label={isVideo ? 'Restart video' : isTurbo ? 'Repaint screen' : 'Refresh now'} onPress={doMenu(() => (isVideo ? fire('vr', {}, null, { label: 'Restart video' }) : isTurbo ? fire('tr', {}, null, { label: 'Repaint' }) : fire('shot', {}, null, { label: 'Refresh' })))} />
+              <MenuItem s={s} label={isSuper ? 'Restart Super' : isVideo ? 'Restart video' : isTurbo ? 'Repaint screen' : 'Refresh now'} onPress={doMenu(() => (isSuper ? restartSuper() : isVideo ? fire('vr', {}, null, { label: 'Restart video' }) : isTurbo ? fire('tr', {}, null, { label: 'Repaint' }) : fire('shot', {}, null, { label: 'Refresh' })))} />
               <MenuItem s={s} label="Type text…" onPress={doMenu(() => setKbOpen(true))} />
               <MenuItem s={s} label="Scroll up" onPress={doMenu(() => fire('wheel', { dy: -300 }, null, { label: 'Scroll up' }))} />
               <MenuItem s={s} label="Scroll down" onPress={doMenu(() => fire('wheel', { dy: 300 }, null, { label: 'Scroll down' }))} />
@@ -735,7 +746,9 @@ export default function ICloudRemoteScreen() {
                   <MenuItem s={s} label="Paste" onPress={doMenu(() => fire('key', { text: 'Paste' }, null, { label: 'Paste' }))} />
                   <MenuItem s={s} label="Select all" onPress={doMenu(() => fire('key', { text: 'SelectAll' }, null, { label: 'Select all' }))} />
                   <MenuItem s={s} label="Screens…" onPress={doMenu(() => setScreenPickOpen(true))} />
-                  {isVideo
+                  {isSuper
+                    ? <MenuItem s={s} label="Restart Super" onPress={doMenu(() => restartSuper())} />
+                    : isVideo
                     ? <MenuItem s={s} label="Restart video" onPress={doMenu(() => fire('vr', {}, null, { label: 'Restart video' }))} />
                     : isTurbo
                     ? <MenuItem s={s} label="Repaint screen" onPress={doMenu(() => fire('tr', {}, null, { label: 'Repaint' }))} />
@@ -744,7 +757,10 @@ export default function ICloudRemoteScreen() {
               )}
               {zoom > 1.01 ? <MenuItem s={s} label="Reset zoom" onPress={doMenu(() => applyZP(1, 0, 0))} /> : null}
               <MenuItem s={s} label="Gestures help" onPress={doMenu(() => showToast(mode === 'web' ? 'Tap the blue bar to type a URL · tap links · scroll with ▲▼ or a drag · pinch to zoom' : 'Move = mouse · tap = click · double-tap = double-click · hold = right-click · pinch = zoom · 2 fingers = pan', 'wait'))} />
-              {isVideo ? (
+              {isSuper ? (
+                <MenuItem s={s} label={`Super quality: ${TQ_LABEL[r.cfg.superQ || 0]}`} accent
+                  onPress={doMenu(() => { const order = [0, 2, 4]; const n = order[(order.indexOf(r.cfg.superQ || 0) + 1) % 3]; r.setCfg({ superQ: n }); r.sendSuperFlag(true, n, 'full'); showToast(`Quality: ${TQ_LABEL[n]}`, 'wait'); })} />
+              ) : isVideo ? (
                 <MenuItem s={s} label={`Video quality: ${TQ_LABEL[r.cfg.videoQ || 0]}`} accent
                   onPress={doMenu(() => { const order = [0, 2, 4]; const n = order[(order.indexOf(r.cfg.videoQ || 0) + 1) % 3]; r.setCfg({ videoQ: n }); fire('vq', { text: String(n) }, null, { label: `Quality: ${TQ_LABEL[n]}` }); })} />
               ) : isTurbo ? (
