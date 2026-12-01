@@ -1,6 +1,7 @@
 import { Tabs } from 'expo-router';
 import { useColorScheme } from 'react-native';
 import Svg, { Rect, Path, Circle } from 'react-native-svg';
+import { tabBarBase } from '../../components/tabBarStyle';
 
 // A personal remote-desktop tool: control the home PC from any network (even a locked Apple-only
 // Wi-Fi) over iCloud, plus a web-over-iCloud browser, a signal detector, and the reachability lab.
@@ -53,6 +54,17 @@ function DocsIcon({ color }) {
   );
 }
 
+function GamesIcon({ color }) {
+  return (
+    <Svg width={26} height={26} viewBox="0 0 24 24">
+      <Path d="M7.5 7h9a4.5 4.5 0 0 1 4.4 3.6l.8 4.3a2.6 2.6 0 0 1-4.5 2.1L15 15.5H9l-2.2 1.5a2.6 2.6 0 0 1-4.5-2.1l.8-4.3A4.5 4.5 0 0 1 7.5 7Z" fill="none" stroke={color} strokeWidth={1.8} strokeLinejoin="round" />
+      <Path d="M8 10v3M6.5 11.5h3" stroke={color} strokeWidth={1.6} strokeLinecap="round" />
+      <Circle cx="15.5" cy="10.6" r="1" fill={color} />
+      <Circle cx="17.8" cy="12.6" r="1" fill={color} />
+    </Svg>
+  );
+}
+
 export default function TabsLayout() {
   const dark = useColorScheme() === 'dark';
   return (
@@ -61,10 +73,7 @@ export default function TabsLayout() {
         headerShown: false,
         tabBarActiveTintColor: dark ? '#0A84FF' : '#007AFF',
         tabBarInactiveTintColor: dark ? '#98989F' : '#8E8E93',
-        tabBarStyle: {
-          backgroundColor: dark ? '#1C1C1E' : '#FFFFFF',
-          borderTopColor: dark ? '#38383A' : '#E5E5EA',
-        },
+        tabBarStyle: tabBarBase(dark),
         tabBarLabelStyle: { fontSize: 11, fontWeight: '500' },
       }}
     >
@@ -73,6 +82,7 @@ export default function TabsLayout() {
       <Tabs.Screen name="index" options={{ title: 'Scout', tabBarIcon: ({ color }) => <ScoutIcon color={color} /> }} />
       <Tabs.Screen name="browser" options={{ title: 'Web', tabBarIcon: ({ color }) => <BrowserIcon color={color} /> }} />
       <Tabs.Screen name="probe" options={{ title: 'Lab', tabBarIcon: ({ color }) => <LabIcon color={color} /> }} />
+      <Tabs.Screen name="games" options={{ title: 'Games', tabBarIcon: ({ color }) => <GamesIcon color={color} /> }} />
       {/* Live Remote (normal-Wi-Fi backup) — reached from the Remote tab's ••• menu, hidden from the bar */}
       <Tabs.Screen name="remote" options={{ href: null, title: 'Live Remote' }} />
     </Tabs>

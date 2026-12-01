@@ -45,3 +45,6 @@ example
 .claude/
 .secrets/
 .build-out/
+
+# games tab data: holds the Drive key and file ids of the games, the repo is PUBLIC (see scripts/build-games-tab.mjs)
+generated/
