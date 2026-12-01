@@ -7,12 +7,14 @@
 //   { t:'dlstop' }                           stop downloading
 //   { t:'del', all:true | ids:[...] }        delete saved files -> { t:'saved', ... }
 //   { t:'fs', level:0|1|2, rot:0|90|270 }    full screen state the page wants
+//   { t:'look', look:'regular'|'doc' }       how the tab should look (the plain arcade, or a Google Doc in a Safari tab)
+//   { t:'leave' }                            the Safari tabs button: go back to the app's own tabs
 // phone -> page: send(message) is called; the screen runs it as window.__fromNative(message).
 
 const ID = /^[A-Za-z0-9_-]{10,80}$/;
 const PROGRESS_EVERY_MS = 250;
 
-export function createBridge({ store, send, onFullscreen, now = Date.now }) {
+export function createBridge({ store, send, onFullscreen, onLook, onLeave, now = Date.now }) {
   let downloading = false;
 
   async function savedMessage() {
@@ -75,6 +77,14 @@ export function createBridge({ store, send, onFullscreen, now = Date.now }) {
               const rot = level && (msg.rot === 90 || msg.rot === 270) ? msg.rot : 0;
               onFullscreen({ level, rot });
             }
+            break;
+
+          case 'look':
+            if (onLook && (msg.look === 'regular' || msg.look === 'doc')) onLook(msg.look);
+            break;
+
+          case 'leave':
+            if (onLeave) onLeave();
             break;
 
           default:

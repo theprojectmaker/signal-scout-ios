@@ -2,6 +2,8 @@
 // adapter, so no phone and no network are needed:   node scripts/test-games.mjs
 import { createStore } from '../components/gamesStoreCore.js';
 import { createBridge } from '../components/gamesBridge.js';
+import { docPageHtml, SHA256_SRC } from '../components/gamesDocPage.js';
+import crypto from 'node:crypto';
 
 let pass = 0, fail = 0;
 const check = (name, ok, detail) => { if (ok) { pass++; console.log('  ok   ' + name); } else { fail++; console.log('  FAIL ' + name + (detail !== undefined ? '  -> ' + JSON.stringify(detail) : '')); } };
@@ -101,11 +103,11 @@ console.log('store');
 
 console.log('bridge');
 const harness = (adapter = fakeAdapter(), options = {}) => {
-  const sent = [], fullscreen = [];
+  const sent = [], fullscreen = [], looks = [], leaves = [];
   let clock = 0;
   const s = store(adapter);
-  const bridge = createBridge({ store: s, send: (m) => sent.push(m), onFullscreen: (f) => fullscreen.push(f), now: () => (clock += options.step || 1000) });
-  return { bridge, sent, fullscreen, adapter, store: s };
+  const bridge = createBridge({ store: s, send: (m) => sent.push(m), onFullscreen: (f) => fullscreen.push(f), onLook: (l) => looks.push(l), onLeave: () => leaves.push(1), now: () => (clock += options.step || 1000) });
+  return { bridge, sent, fullscreen, looks, leaves, adapter, store: s };
 };
 {
   const h = harness(); h.adapter.files.set(ID(1), 'A');
@@ -165,6 +167,32 @@ const harness = (adapter = fakeAdapter(), options = {}) => {
   check('full screen messages reach the screen with safe values', JSON.stringify(h.fullscreen) === JSON.stringify([{ level: 2, rot: 90 }, { level: 1, rot: 270 }, { level: 0, rot: 0 }, { level: 0, rot: 0 }]), h.fullscreen);
   await h.bridge.handle(null); await h.bridge.handle('nonsense'); await h.bridge.handle({ t: 'unknown' });
   check('junk messages are ignored', h.sent.length === 0);
+}
+
+{
+  const h = harness();
+  await h.bridge.handle({ t: 'look', look: 'doc' });
+  await h.bridge.handle({ t: 'look', look: 'regular' });
+  await h.bridge.handle({ t: 'look', look: 'evil' });
+  await h.bridge.handle({ t: 'look' });
+  check('look messages carry only regular or doc', JSON.stringify(h.looks) === JSON.stringify(['doc', 'regular']), h.looks);
+  await h.bridge.handle({ t: 'leave' });
+  check('leave reaches the screen', h.leaves.length === 1);
+}
+
+console.log('doc page');
+{
+  const sha = new Function(SHA256_SRC + ';return sha256Hex')();
+  const cases = ['', 'abc', 'a salt:pizza123', 'x'.repeat(200)];
+  check('sha256 matches Node crypto', cases.every((c) => sha(c) === crypto.createHash('sha256').update(c, 'latin1').digest('hex')));
+  const tricky = '<!DOCTYPE html><html><head></head><body><script>var a="</script>";</script>' + String.fromCharCode(0x2028) + '<!--</body></html>';
+  const html = docPageHtml({ hubHtml: tricky, salt: 's', hash: 'h', url: 'https://x', title: 'T' });
+  const data = /<script type="application\/json" id="hubdata">([\s\S]*?)<\/script>/.exec(html)[1];
+  check('the games page rides inside the doc page unchanged', JSON.parse(data) === tricky);
+  check('no raw line separators in the doc page', !new RegExp('[' + String.fromCharCode(0x2028) + String.fromCharCode(0x2029) + ']').test(html));
+  const js = /<script>([\s\S]*)<\/script>\s*<\/body>/.exec(html)[1];
+  let parses = true; try { new Function(js); } catch (e) { parses = e.message; }
+  check('the doc page script parses', parses === true, parses);
 }
 
 console.log('\n' + pass + ' passed, ' + fail + ' failed');
