@@ -35,6 +35,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # generated/games-hub.generated.js holds the Drive key + file ids for the Games tab and is
+      # git-ignored (this repo is public) — it only exists on the machine that ran
+      # scripts/build-games-tab.mjs. games.js already has a runtime fallback (HUB = null, "games
+      # not included") for when this module has no real data, but Metro resolves a static
+      # require() at BUNDLE time, so a missing file fails the whole build before that fallback
+      # ever runs. This stub carries no secret — it's the same null the runtime fallback expects —
+      # it just has to exist so Metro can resolve the require() on a clean checkout.
+      - name: Stub the Games-tab data module if the real one wasn't generated
+        run: |
+          mkdir -p generated
+          if [ ! -f generated/games-hub.generated.js ]; then
+            echo 'module.exports = null;' > generated/games-hub.generated.js
+          fi
+
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
