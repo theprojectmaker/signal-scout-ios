@@ -5,7 +5,8 @@ import { tabBarBase } from '../../components/tabBarStyle';
 
 // A personal remote-desktop tool: control the home PC from any network (even a locked Apple-only
 // Wi-Fi) over iCloud, plus a web-over-iCloud browser, a signal detector, and the reachability lab.
-// Remote desktop is the hero — it's the landing tab. (AI / notes / photos live in the Aria app.)
+// Remote desktop is the hero — it's the landing tab. AI chat (2026-12-01) lives here, not in Aria —
+// Aria stays strictly offline/private as marketed; this app isn't, so a cloud AI mode fits here.
 export const unstable_settings = { initialRouteName: 'icloudremote' };
 
 function ScoutIcon({ color }) {
@@ -54,6 +55,15 @@ function DocsIcon({ color }) {
   );
 }
 
+function AiIcon({ color }) {
+  return (
+    <Svg width={26} height={26} viewBox="0 0 24 24">
+      <Path d="M12 2.5 14 8l5.5 2-5.5 2-2 5.5-2-5.5L4.5 10 10 8l2-5.5Z" fill="none" stroke={color} strokeWidth={1.6} strokeLinejoin="round" />
+      <Circle cx="18.5" cy="18.5" r="1.6" fill={color} />
+    </Svg>
+  );
+}
+
 function GamesIcon({ color }) {
   return (
     <Svg width={26} height={26} viewBox="0 0 24 24">
@@ -82,6 +92,7 @@ export default function TabsLayout() {
       <Tabs.Screen name="index" options={{ title: 'Scout', tabBarIcon: ({ color }) => <ScoutIcon color={color} /> }} />
       <Tabs.Screen name="browser" options={{ title: 'Web', tabBarIcon: ({ color }) => <BrowserIcon color={color} /> }} />
       <Tabs.Screen name="probe" options={{ title: 'Lab', tabBarIcon: ({ color }) => <LabIcon color={color} /> }} />
+      <Tabs.Screen name="aichat" options={{ title: 'AI', tabBarIcon: ({ color }) => <AiIcon color={color} /> }} />
       <Tabs.Screen name="games" options={{ title: 'Games', tabBarIcon: ({ color }) => <GamesIcon color={color} /> }} />
       {/* Live Remote (normal-Wi-Fi backup) — reached from the Remote tab's ••• menu, hidden from the bar */}
       <Tabs.Screen name="remote" options={{ href: null, title: 'Live Remote' }} />

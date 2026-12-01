@@ -236,6 +236,34 @@ public class CloudKitRcModule: Module {
       self.containerFor(containerId).publicCloudDatabase.add(op)
     }
 
+    // putRecordWithAsset: same as putRecord, plus one CKAsset field built from a local file path
+    // (e.g. an image-picker or document-picker URI's local path). Used by the AI chat tab to attach
+    // a photo/file to an AIReq record — CKAsset avoids the ~1MB string-field limit a base64 field
+    // would hit, and is CDN-backed so the VM-side relay can download it with a plain signed URL.
+    AsyncFunction("putRecordWithAsset") { (recordType: String, recordName: String, fieldsJSON: String, filePath: String, assetField: String, promise: Promise) in
+      guard let data = fieldsJSON.data(using: .utf8),
+            let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+        promise.reject("ERR_CK_JSON", "bad fieldsJSON")
+        return
+      }
+      let record = CKRecord(recordType: recordType, recordID: CKRecord.ID(recordName: recordName))
+      for (key, value) in fields {
+        if let s = value as? String { record[key] = s as NSString }
+        else if let n = value as? NSNumber { record[key] = self.intKeys.contains(key) ? NSNumber(value: n.int64Value) : NSNumber(value: n.doubleValue) }
+      }
+      let url = filePath.hasPrefix("file://") ? URL(string: filePath)! : URL(fileURLWithPath: filePath)
+      record[assetField] = CKAsset(fileURL: url)
+      let op = CKModifyRecordsOperation(recordsToSave: [record], recordIDsToDelete: nil)
+      op.savePolicy = .allKeys
+      op.modifyRecordsResultBlock = { result in
+        switch result {
+        case .success: promise.resolve(recordName)
+        case .failure(let error): promise.reject("ERR_CK_PUT", error.localizedDescription)
+        }
+      }
+      self.container.publicCloudDatabase.add(op)
+    }
+
     AsyncFunction("deleteRecord") { (recordName: String, promise: Promise) in
       self.container.publicCloudDatabase.delete(withRecordID: CKRecord.ID(recordName: recordName)) { _, error in
         if let error = error { promise.reject("ERR_CK_DELETE", error.localizedDescription) }

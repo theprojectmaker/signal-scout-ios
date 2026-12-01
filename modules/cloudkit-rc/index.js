@@ -6,6 +6,7 @@
 // Native interface:
 //   saveRecord(recordType, fieldsJSON) -> Promise<recordName>
 //   queryRecords(recordType, room, limit) -> Promise<JSON array string>
+//   putRecordWithAsset(recordType, recordName, fieldsJSON, filePath, assetField) -> Promise<recordName>
 //   deleteRecord(recordName) -> Promise<null>
 import { requireOptionalNativeModule } from 'expo-modules-core';
 

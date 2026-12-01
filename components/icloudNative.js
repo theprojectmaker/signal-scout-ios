@@ -53,3 +53,13 @@ export async function nativePutTo(containerId, recordType, recordName, fields) {
 // my own "HQ video" container id, for the parallel 2026-11-30 experiment — reuses the hasContainer2/
 // nativeGetFrom/nativePutTo helpers just above, added by another session for its own "Super" mode
 export const HQ_CONTAINER = 'iCloud.com.solyapps.signalscout.video';
+
+// ---- AI chat over iCloud (2026-12-01) — same container as everything else above, two new record
+// types (AIReq/AIResp) plus a per-room AIKey. Only present on a build with putRecordWithAsset.
+export const hasAiAsset = !!CloudKitRc && typeof CloudKitRc.putRecordWithAsset === 'function';
+
+// filePath: a local file URI (image-picker/document-picker asset.uri) or plain path; omit for a
+// text-only question.
+export async function nativePutWithAsset(recordType, recordName, fields, filePath, assetField) {
+  return CloudKitRc.putRecordWithAsset(recordType, recordName, JSON.stringify(fields), filePath, assetField);
+}
