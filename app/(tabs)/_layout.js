@@ -4,9 +4,10 @@ import Svg, { Rect, Path, Circle } from 'react-native-svg';
 import { tabBarBase } from '../../components/tabBarStyle';
 
 // A personal remote-desktop tool: control the home PC from any network (even a locked Apple-only
-// Wi-Fi) over iCloud, plus a web-over-iCloud browser, a signal detector, and the reachability lab.
-// Remote desktop is the hero — it's the landing tab. AI chat (2026-12-01) lives here, not in Aria —
-// Aria stays strictly offline/private as marketed; this app isn't, so a cloud AI mode fits here.
+// Wi-Fi) over iCloud, a signal detector, and the reachability lab. Remote desktop is the hero —
+// it's the landing tab. AI chat (2026-12-01) lives here, not in Aria — Aria stays strictly
+// offline/private as marketed; this app isn't, so a cloud AI mode fits here. The Docs and Web
+// tabs were dropped from the bar (2026-12-01); their routes still exist but aren't reachable.
 export const unstable_settings = { initialRouteName: 'icloudremote' };
 
 function ScoutIcon({ color }) {
@@ -28,14 +29,6 @@ function RemoteIcon({ color }) {
     </Svg>
   );
 }
-function BrowserIcon({ color }) {
-  return (
-    <Svg width={26} height={26} viewBox="0 0 24 24">
-      <Path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z" fill="none" stroke={color} strokeWidth={1.8} />
-      <Path d="M3 12h18M12 3c2.5 2.3 2.5 15.7 0 18M12 3c-2.5 2.3-2.5 15.7 0 18" fill="none" stroke={color} strokeWidth={1.6} />
-    </Svg>
-  );
-}
 function LabIcon({ color }) {
   return (
     <Svg width={26} height={26} viewBox="0 0 24 24">
@@ -45,16 +38,6 @@ function LabIcon({ color }) {
     </Svg>
   );
 }
-function DocsIcon({ color }) {
-  return (
-    <Svg width={26} height={26} viewBox="0 0 24 24">
-      <Path d="M7 3h7l4 4v14H7z" fill="none" stroke={color} strokeWidth={1.8} strokeLinejoin="round" />
-      <Path d="M14 3v4h4" fill="none" stroke={color} strokeWidth={1.8} strokeLinejoin="round" />
-      <Path d="M9.5 12h6M9.5 15h6M9.5 18h3.5" stroke={color} strokeWidth={1.6} strokeLinecap="round" />
-    </Svg>
-  );
-}
-
 function AiIcon({ color }) {
   return (
     <Svg width={26} height={26} viewBox="0 0 24 24">
@@ -88,14 +71,15 @@ export default function TabsLayout() {
       }}
     >
       <Tabs.Screen name="icloudremote" options={{ title: 'Remote', tabBarIcon: ({ color }) => <RemoteIcon color={color} /> }} />
-      <Tabs.Screen name="docs" options={{ title: 'Docs', tabBarIcon: ({ color }) => <DocsIcon color={color} /> }} />
       <Tabs.Screen name="index" options={{ title: 'Scout', tabBarIcon: ({ color }) => <ScoutIcon color={color} /> }} />
-      <Tabs.Screen name="browser" options={{ title: 'Web', tabBarIcon: ({ color }) => <BrowserIcon color={color} /> }} />
       <Tabs.Screen name="probe" options={{ title: 'Lab', tabBarIcon: ({ color }) => <LabIcon color={color} /> }} />
       <Tabs.Screen name="aichat" options={{ title: 'AI', tabBarIcon: ({ color }) => <AiIcon color={color} /> }} />
       <Tabs.Screen name="games" options={{ title: 'Games', tabBarIcon: ({ color }) => <GamesIcon color={color} /> }} />
       {/* Live Remote (normal-Wi-Fi backup) — reached from the Remote tab's ••• menu, hidden from the bar */}
       <Tabs.Screen name="remote" options={{ href: null, title: 'Live Remote' }} />
+      {/* Docs and Web tabs removed from the bar (2026-12-01) — routes kept so nothing dangling breaks, just unreachable */}
+      <Tabs.Screen name="docs" options={{ href: null, title: 'Docs' }} />
+      <Tabs.Screen name="browser" options={{ href: null, title: 'Web' }} />
     </Tabs>
   );
 }
