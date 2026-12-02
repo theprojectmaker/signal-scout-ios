@@ -150,7 +150,7 @@ const BRIDGE = `<script>(function(){
 })();</script>`;
 
 const PANEL_HTML = `<div id="fsx"><button id="fsb" aria-label="Screen options">&#9974;</button><div id="fsp"><button class="act" id="fsExit">Exit full screen</button><button class="act" id="fsSwap">Full full screen</button><button class="act" id="fsRot">Rotate</button></div></div>`;
-const OFFLINE_HTML = `<div id="off"><div class="sheet"><h3>Games on this phone</h3><p id="offTxt"></p><div class="meter"><i id="offBar"></i></div><p id="offMsg"></p><p>Every game downloads the first time you open it. Download them all here to play with no signal. If the phone runs very low on space, iOS can clear them; they are easy to download again.</p><p>Look of this tab: Regular.</p><div class="row"><button class="act alt" id="lookDoc">Switch to Google Doc look</button></div><div class="row"><button class="act" id="offAll">Download all</button><button class="act alt" id="offStop">Stop</button><button class="act alt" id="offDel">Delete all</button><button class="act alt" id="offClose">Close</button></div></div></div>`;
+const OFFLINE_HTML = `<div id="off"><div class="sheet"><h3>Games on this phone</h3><p id="offTxt"></p><div class="meter"><i id="offBar"></i></div><p id="offMsg"></p><p>Opening this tab already saves as many whole games as fit on the phone, so most of them are ready to play with no signal. Tap Download all any time to fetch whatever is still missing. If the phone runs very low on space, iOS can clear saved games; they are easy to download again.</p><p>Look of this tab: Regular.</p><div class="row"><button class="act alt" id="lookDoc">Switch to Google Doc look</button></div><div class="row"><button class="act" id="offAll">Download all</button><button class="act alt" id="offStop">Stop</button><button class="act alt" id="offDel">Delete all</button><button class="act alt" id="offClose">Close</button></div></div></div>`;
 
 const UI = `<script>(function(){
   var fsLevel = 0, rot = 0, panelTimer = 0;
@@ -195,22 +195,65 @@ const UI = `<script>(function(){
     $('offAll').disabled = !!dl; $('offStop').style.display = dl ? '' : 'none';
     $('offDel').textContent = armed ? 'Tap again to delete everything' : 'Delete all';
   }
-  window.__on('saved', function (m) { saved = {}; (m.ids || []).forEach(function (id) { saved[id] = 1; }); free = m.free == null ? null : m.free; markGames(); paintOff(); render(); });
+  // Missing-game ids not yet saved, one entry per game (its whole set of parts), smallest game
+  // first — so when everything doesn't fit, as many WHOLE games as possible still get saved
+  // instead of refusing outright or leaving games half-downloaded.
+  function missingByGame() {
+    var out = [];
+    GAMES.forEach(function (g) {
+      var parts = (g.parts || []).filter(function (id) { return !saved[id]; });
+      if (!parts.length) return;
+      var bytes = 0; parts.forEach(function (id) { bytes += (window.__PB[id] || 0); });
+      out.push({ parts: parts, bytes: bytes });
+    });
+    out.sort(function (a, b) { return a.bytes - b.bytes; });
+    return out;
+  }
+  // Greedily keeps smallest-first games until the free-space margin would be crossed; returns
+  // {items, need, skipped} — skipped = games left out because they didn't fit.
+  function fitToFree(games, freeBytes) {
+    var items = [], need = 0, skipped = 0;
+    for (var i = 0; i < games.length; i++) {
+      var g = games[i];
+      if (freeBytes != null && need + g.bytes > freeBytes - 300e6) { skipped++; continue; }
+      need += g.bytes;
+      g.parts.forEach(function (id) { if (!items.some(function (x) { return x.id === id; })) items.push({ id: id, bytes: window.__PB[id] || 0 }); });
+    }
+    return { items: items, need: need, skipped: skipped };
+  }
+  var autoStarted = false;
+  window.__on('saved', function (m) {
+    saved = {}; (m.ids || []).forEach(function (id) { saved[id] = 1; }); free = m.free == null ? null : m.free; markGames(); paintOff(); render();
+    // Opening the tab saves as many whole games as fit on the phone automatically — no tap needed.
+    if (!autoStarted && !dl) {
+      autoStarted = true;
+      var fit = fitToFree(missingByGame(), free);
+      if (fit.items.length) {
+        failed = 0; msg = '';
+        dl = { done: 0, total: fit.items.length, bytes: 0, totalBytes: fit.need };
+        paintOff();
+        window.__post({ t: 'dl', items: fit.items });
+      }
+    }
+  });
   window.__on('dlp', function (m) { dl = m; paintOff(); });
-  window.__on('dld', function (m) { dl = null; failed = (m.failed || []).length; msg = m.stopped ? 'Stopped. What was downloaded is kept.' : (failed ? '' : 'Done. Everything is saved on this phone.'); window.__post({ t: 'saved' }); });
+  window.__on('dld', function (m) {
+    dl = null; failed = (m.failed || []).length;
+    msg = m.stopped ? 'Stopped. What was downloaded is kept.' : (failed ? '' : 'Done. Everything that fits on this phone is saved.');
+    window.__post({ t: 'saved' });
+  });
   window.__on('blur', function () { stop(); });
   $('offb').onclick = function () { msg = ''; armed = 0; $('off').classList.add('on'); window.__post({ t: 'saved' }); paintOff(); };
   $('offClose').onclick = function () { $('off').classList.remove('on'); };
   $('lookDoc').onclick = function () { window.__post({ t: 'look', look: 'doc' }); };
   $('offAll').onclick = function () {
-    var items = [], need = 0;
-    GAMES.forEach(function (g) { (g.parts || []).forEach(function (id) { if (!saved[id] && !items.some(function (x) { return x.id === id; })) { items.push({ id: id, bytes: window.__PB[id] || 0 }); need += (window.__PB[id] || 0); } }); });
-    if (!items.length) { msg = 'Everything is already saved.'; paintOff(); return; }
-    if (free != null && need > free - 300e6) { msg = 'Not enough space: this needs ' + gb(need) + ' and the phone has ' + gb(free) + ' free.'; paintOff(); return; }
-    failed = 0; msg = '';
-    dl = { done: 0, total: items.length, bytes: 0, totalBytes: need };
+    var fit = fitToFree(missingByGame(), free);
+    if (!fit.items.length) { msg = fit.skipped ? 'Not enough free space on the phone for any more games.' : 'Everything is already saved.'; paintOff(); return; }
+    failed = 0;
+    msg = fit.skipped ? ('Downloading what fits — ' + fit.skipped + ' larger game(s) skipped for now (not enough free space). Delete something, or clear space, and tap Download all again.') : '';
+    dl = { done: 0, total: fit.items.length, bytes: 0, totalBytes: fit.need };
     paintOff();
-    window.__post({ t: 'dl', items: items });
+    window.__post({ t: 'dl', items: fit.items });
   };
   $('offStop').onclick = function () { window.__post({ t: 'dlstop' }); };
   $('offDel').onclick = function () {
