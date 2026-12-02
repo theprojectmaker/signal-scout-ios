@@ -1,5 +1,5 @@
-import React, { useState, useCallback, useRef } from 'react';
-import { View, Text, Pressable, FlatList, TextInput, StyleSheet, Modal, Alert, Image, KeyboardAvoidingView, Platform } from 'react-native';
+import React, { useState, useCallback, useRef, useEffect } from 'react';
+import { View, Text, Pressable, FlatList, TextInput, StyleSheet, Modal, Alert, Image, KeyboardAvoidingView, Platform, Animated, Easing } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Path } from 'react-native-svg';
 import { useTheme } from '../../components/theme';
@@ -31,6 +31,55 @@ function GearIcon({ color }) {
   );
 }
 
+// Answer-in-progress animation: three bouncing dots + a label that walks through the stages of
+// getting an answer back over iCloud (send → relay picks it up → model thinks → writes). Pure
+// client-side timing (the relay is poll-based, no live progress signal), so it just shows motion
+// while we wait for the AIResp to land.
+const THINK_STAGES = ['Sending…', 'Reaching the AI…', 'Thinking…', 'Writing the answer…', 'Still working…'];
+function ThinkingAnim({ t }) {
+  const [stage, setStage] = useState(0);
+  const d0 = useRef(new Animated.Value(0)).current;
+  const d1 = useRef(new Animated.Value(0)).current;
+  const d2 = useRef(new Animated.Value(0)).current;
+  const dots = [d0, d1, d2];
+  useEffect(() => {
+    const timers = [
+      setTimeout(() => setStage(1), 2200),
+      setTimeout(() => setStage(2), 6000),
+      setTimeout(() => setStage(3), 14000),
+      setTimeout(() => setStage(4), 30000),
+    ];
+    return () => timers.forEach(clearTimeout);
+  }, []);
+  useEffect(() => {
+    const loops = dots.map((d, i) => Animated.loop(Animated.sequence([
+      Animated.delay(i * 160),
+      Animated.timing(d, { toValue: 1, duration: 340, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+      Animated.timing(d, { toValue: 0, duration: 340, easing: Easing.inOut(Easing.quad), useNativeDriver: true }),
+      Animated.delay((2 - i) * 160),
+    ])));
+    loops.forEach((l) => l.start());
+    return () => loops.forEach((l) => l.stop());
+  }, []);
+  return (
+    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 9, paddingVertical: 2 }}>
+      <View style={{ flexDirection: 'row', gap: 4 }}>
+        {dots.map((d, i) => (
+          <Animated.View
+            key={i}
+            style={{
+              width: 7, height: 7, borderRadius: 4, backgroundColor: t.blue,
+              opacity: d.interpolate({ inputRange: [0, 1], outputRange: [0.3, 1] }),
+              transform: [{ translateY: d.interpolate({ inputRange: [0, 1], outputRange: [0, -5] }) }],
+            }}
+          />
+        ))}
+      </View>
+      <Text style={{ color: t.label2, fontSize: 15 }}>{THINK_STAGES[stage]}</Text>
+    </View>
+  );
+}
+
 function Bubble({ m, t }) {
   const mine = m.role === 'user';
   return (
@@ -38,7 +87,7 @@ function Bubble({ m, t }) {
       <View style={[styles(t).bubble, { backgroundColor: mine ? t.bubbleUser : t.bubbleAI }]}>
         {m.imageUri ? <Image source={{ uri: m.imageUri }} style={styles(t).thumb} /> : null}
         {m.pending ? (
-          <Text style={[styles(t).bubbleTxt, { color: mine ? t.onBlue : t.label2 }]}>Thinking…</Text>
+          <ThinkingAnim t={t} />
         ) : m.error ? (
           <Text style={[styles(t).bubbleTxt, { color: t.red }]}>{m.error}</Text>
         ) : (
