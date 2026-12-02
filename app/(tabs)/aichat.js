@@ -96,12 +96,11 @@ export default function AiChatScreen() {
   const send = useCallback(async () => {
     const text = input.trim();
     if (!text && !attachment) return;
-    if (!r.keySaved) { openSettings(); return; }
     setInput(''); const att = attachment; setAttachment(null);
     const res = await r.ask(text, att);
     if (!res.ok) Alert.alert('Could not send', res.error || 'Unknown error');
     setTimeout(() => listRef.current && listRef.current.scrollToEnd({ animated: true }), 100);
-  }, [input, attachment, r, openSettings]);
+  }, [input, attachment, r]);
 
   return (
     <SafeAreaView style={s.safe} edges={['top']}>
@@ -112,11 +111,6 @@ export default function AiChatScreen() {
 
       {!r.ready ? (
         <View style={s.center}><Text style={s.note}>Needs the installed app (not the web preview).</Text></View>
-      ) : !r.keySaved ? (
-        <View style={s.center}>
-          <Text style={s.note}>Add your own Gemini API key to start — it's sent once over iCloud and never resent.</Text>
-          <Pressable style={s.bigBtn} onPress={openSettings}><Text style={s.bigBtnTxt}>Add API key</Text></Pressable>
-        </View>
       ) : (
         <FlatList
           ref={listRef}
@@ -152,8 +146,8 @@ export default function AiChatScreen() {
       <Modal visible={settingsOpen} animationType="slide" transparent onRequestClose={() => setSettingsOpen(false)}>
         <View style={s.modalBackdrop}>
           <View style={s.modalCard}>
-            <Text style={s.modalTitle}>Gemini API key</Text>
-            <Text style={s.modalNote}>Get a free key at aistudio.google.com/apikey. It's stored on your device and sent once over iCloud to the relay that answers your questions — never resent with every message.</Text>
+            <Text style={s.modalTitle}>Your own API key (optional)</Text>
+            <Text style={s.modalNote}>AI chat already works with no key — questions are answered by a shared key on the relay. Add your own Gemini key (aistudio.google.com/apikey) only if you want this device to use it instead. It's sent once over iCloud, never resent with every message.</Text>
             <TextInput
               style={s.modalInput}
               value={keyDraft}
@@ -181,8 +175,6 @@ const styles = (t) => StyleSheet.create({
   title: { fontSize: 28, fontWeight: '700', color: t.label },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 32 },
   note: { color: t.label2, textAlign: 'center', fontSize: 15, lineHeight: 21 },
-  bigBtn: { marginTop: 16, backgroundColor: t.blue, paddingHorizontal: 20, paddingVertical: 12, borderRadius: 12 },
-  bigBtnTxt: { color: t.onBlue, fontWeight: '700', fontSize: 16 },
   row: { flexDirection: 'row', marginBottom: 10 },
   rowMine: { justifyContent: 'flex-end' },
   bubble: { maxWidth: '82%', borderRadius: 16, paddingHorizontal: 14, paddingVertical: 10 },

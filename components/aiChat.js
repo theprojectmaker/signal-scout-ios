@@ -1,12 +1,18 @@
 // AI chat over iCloud (2026-12-01) — a text/photo/file chat that works even on the restricted
-// school Wi-Fi where only Apple hosts are reachable, because the actual Gemini call happens on an
+// school Wi-Fi where only Apple hosts are reachable, because the actual AI call happens on an
 // always-on relay (the Classroom VM, not this user's PC) reached entirely through CloudKit, the
-// same container iCloud Remote already uses. The user supplies their own Gemini API key.
+// same container iCloud Remote already uses.
 //
-//   this app  --(AIReq, + AIKey once)-->  CloudKit public DB  <--(poll)--  ai-relay.mjs
-//   this app  <--(AIResp)----------------  CloudKit public DB  <--(write)--  ai-relay.mjs
+// No API key needed: the relay answers with a shared chain of already-deployed keys (Groq first,
+// then Gemini, then OpenRouter — see ai-relay.mjs), so sending works with nothing configured.
+// Settings still lets the user set a personal key (saved as a per-room AIKey record) — the relay
+// tries that FIRST if present, then falls back to the shared chain — but it's optional, never a
+// gate on sending.
 //
-// No streaming — the relay polls, calls Gemini, writes the full answer once. This hook polls for
+//   this app  --(AIReq, + optional AIKey)-->  CloudKit public DB  <--(poll)--  ai-relay.mjs
+//   this app  <--(AIResp)--------------------  CloudKit public DB  <--(write)--  ai-relay.mjs
+//
+// No streaming — the relay polls, answers, writes the full answer once. This hook polls for
 // the matching AIResp every ~1.5s until done or timeout (~60s), surfacing a simple "Thinking…"
 // status in between. Needs a build with the native CloudKitRc module (hasNativeCK) at minimum;
 // file/photo attachments additionally need hasAiAsset (putRecordWithAsset).
@@ -76,7 +82,7 @@ export function useAiChat() {
       }
     }
     setMessages((prev) => prev.map((m) => (m.id === msgId
-      ? { ...m, pending: false, error: 'No answer after 60s — the relay may be down, or the Gemini key may be missing/invalid.' }
+      ? { ...m, pending: false, error: 'No answer after 60s — the relay may be down.' }
       : m)));
   }, [room]);
 
@@ -85,7 +91,6 @@ export function useAiChat() {
     if (!room) return { ok: false, error: 'Not ready yet.' };
     if (!hasNativeCK) return { ok: false, error: 'Needs the installed app (not the web preview).' };
     if (attachment && !hasAiAsset) return { ok: false, error: 'This build can’t attach files yet — update the app.' };
-    if (!keySaved) return { ok: false, error: 'Add your Gemini API key in Settings first.' };
 
     const seq = Date.now() + (++seqRef.current % 1000); // monotonic-ish, unique per device
     const userMsgId = `u${seq}`;
@@ -110,7 +115,7 @@ export function useAiChat() {
       setMessages((prev) => prev.map((m) => (m.id === askMsgId ? { ...m, pending: false, error: msg } : m)));
       return { ok: false, error: msg };
     }
-  }, [room, keySaved, pollForAnswer]);
+  }, [room, pollForAnswer]);
 
   const clearMessages = useCallback(() => setMessages([]), []);
 
