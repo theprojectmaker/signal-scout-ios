@@ -165,6 +165,7 @@ export default function ICloudRemoteScreen() {
   const [hostsAt, setHostsAt] = useState(0);
   const [hostsErr, setHostsErr] = useState('');
   const [listBusy, setListBusy] = useState(false);
+  const [navOpen, setNavOpen] = useState(false);
   const refreshHosts = useCallback(async () => {
     if (!r.cfg.container || !r.cfg.room) return;
     setListBusy(true);
@@ -247,7 +248,7 @@ export default function ICloudRemoteScreen() {
   }, [drawerOpen, drawerAnim]);
   const [fabOpen, setFabOpen] = useState(false);
   const [fabShown, setFabShown] = useState(true);
-  const [secOpen, setSecOpen] = useState({ display: true, input: true, keys: false, web: true, more: false });
+  const [secOpen, setSecOpen] = useState({ display: true, input: true, displays: false, keys: false, web: true, more: false });
   const toggleSec = (k) => setSecOpen((o) => ({ ...o, [k]: !o[k] }));
   const [kbOpen, setKbOpen] = useState(false);       // "Type text" sheet
   const [keysOpen, setKeysOpen] = useState(false);
@@ -722,25 +723,32 @@ export default function ICloudRemoteScreen() {
       <View style={[s.listRoot, { paddingTop: insets.top }]}>
         <StatusBar style={dark ? 'light' : 'dark'} />
         <View style={s.appBar}>
+          <Pressable onPress={() => setNavOpen(true)} hitSlop={10} style={s.appBarBtn}><Ico name="menu" size={22} color={t.label2} /></Pressable>
           <Text style={s.appTitle}>Remote Access</Text>
           <Pressable onPress={refreshHosts} hitSlop={10} style={s.appBarBtn}>{listBusy ? <ActivityIndicator size="small" color={t.label2} /> : <Ico name="refresh" size={21} color={t.label2} />}</Pressable>
-          <Pressable onPress={() => setSetupOpen(true)} hitSlop={10} style={s.appBarBtn}><Ico name="settings" size={21} color={t.label2} /></Pressable>
+          <Pressable onPress={() => setNavOpen(true)} hitSlop={6} style={s.avatar}><Text style={s.avatarTxt}>{(pcName || 'P')[0].toUpperCase()}</Text></Pressable>
         </View>
         <ScrollView contentContainerStyle={s.listBody}>
-          <Text style={s.sectionHead}>Remote devices</Text>
-          <View style={s.cardGroup}>
-            {devices.map((d, i) => (
+          <Text style={s.sectionHead}>This device</Text>
+          <View style={[s.cardGroup, s.thisDevice]}>
+            <View style={[s.devIcon, { backgroundColor: t.fill }]}><Ico name="monitor" size={22} color={t.label3} /></View>
+            <View style={s.flex}>
+              <Text style={[s.devName, { color: t.label2 }]}>{Platform.OS === 'ios' ? 'This iPad' : 'This device'}</Text>
+              <Text style={s.devStatus}>Remote access to this device isn’t available. You can still connect to your other devices.</Text>
+            </View>
+          </View>
+          <Text style={[s.sectionHead, { marginTop: 22 }]}>Remote devices</Text>
+          <View style={s.tileGrid}>
+            {devices.map((d) => (
               <Pressable key={d.id} onPress={() => openDevice(d.id)} disabled={needsSetup}
-                style={({ pressed }) => [s.devRow, i > 0 && s.devSep, pressed && { backgroundColor: t.fill }, !d.online && { opacity: 0.72 }]}>
-                <View style={[s.devIcon, { backgroundColor: d.online ? ACCENT : t.fill }]}><Ico name={d.icon} size={22} color={d.online ? '#fff' : t.label2} /></View>
-                <View style={s.flex}>
-                  <Text style={s.devName} numberOfLines={1}>{d.name}</Text>
-                  <View style={s.devStatusRow}>
-                    <View style={[s.devDot, { backgroundColor: d.online ? '#1E8E3E' : '#9AA0A6' }]} />
-                    <Text style={[s.devStatus, d.online && { color: '#1E8E3E' }]} numberOfLines={1}>{d.status}</Text>
-                  </View>
+                style={({ pressed }) => [s.tile, { width: winW >= 700 ? 230 : '100%' }, pressed && { backgroundColor: t.fill }]}>
+                <View style={[s.tileArt, { backgroundColor: d.online ? (t.dark ? 'rgba(138,180,248,0.14)' : '#E8F0FE') : t.fill }]}>
+                  <Ico name={d.icon} size={40} color={d.online ? (t.dark ? '#8AB4F8' : ACCENT) : t.label3} sw={1.6} />
                 </View>
-                <Ico name="chevR" size={18} color={t.label3} />
+                <View style={s.tileText}>
+                  <Text style={[s.devName, !d.online && { color: t.label2 }]} numberOfLines={1}>{d.name}</Text>
+                  <Text style={[s.devStatus, d.online && { color: t.dark ? '#81C995' : '#1E8E3E' }]} numberOfLines={1}>{d.status}</Text>
+                </View>
               </Pressable>
             ))}
           </View>
@@ -748,18 +756,29 @@ export default function ICloudRemoteScreen() {
           {!pcOnline && hostsAt ? (
             <Text style={s.listNote}>You can still connect while it shows Offline — the status comes from the PC bridge’s heartbeat, which older bridges don’t send.</Text>
           ) : null}
-          <View style={s.infoCard}>
-            <Ico name="lock" size={18} color={t.label2} />
-            <Text style={s.infoTxt}>
-              Connections go through iCloud, so they work on Wi-Fi that blocks other remote apps. A PIN protects each session{remembered ? ' (remembered on this device)' : ''}.
-            </Text>
-          </View>
-          {remembered ? (
-            <Pressable onPress={forgetPin} style={s.linkBtn}><Text style={s.linkTxt}>Forget my PIN on this device</Text></Pressable>
-          ) : null}
-          <Pressable onPress={() => setLogOpen(true)} style={s.linkBtn}><Text style={s.linkTxt}>Error log</Text></Pressable>
-          <Pressable onPress={() => router.push('/remote')} style={s.linkBtn}><Text style={s.linkTxt}>Live Remote (faster, normal Wi-Fi)</Text></Pressable>
         </ScrollView>
+
+        {/* ---------- left navigation drawer (menu button) ---------- */}
+        <Modal visible={navOpen} transparent animationType="fade" onRequestClose={() => setNavOpen(false)}>
+          <View style={s.navBackdropRow}>
+            <View style={[s.nav, { paddingTop: insets.top + 12 }]}>
+              <View style={s.navHead}>
+                <View style={[s.avatar, { width: 44, height: 44, borderRadius: 22 }]}><Text style={[s.avatarTxt, { fontSize: 18 }]}>{(pcName || 'P')[0].toUpperCase()}</Text></View>
+                <Text style={s.navTitle}>Remote Access</Text>
+                <Text style={s.navSub}>Signed in with iCloud{r.native ? '' : ' (web)'}</Text>
+              </View>
+              <NavItem s={s} t={t} icon="monitor" label="Remote Access" active onPress={() => setNavOpen(false)} />
+              <NavItem s={s} t={t} icon="refresh" label="Refresh devices" onPress={() => { setNavOpen(false); refreshHosts(); }} />
+              <NavItem s={s} t={t} icon="settings" label="Settings" onPress={() => { setNavOpen(false); setTimeout(() => setSetupOpen(true), 200); }} />
+              <NavItem s={s} t={t} icon="log" label="Error log" onPress={() => { setNavOpen(false); setTimeout(() => setLogOpen(true), 200); }} />
+              <NavItem s={s} t={t} icon="globe" label="Live Remote (normal Wi-Fi)" onPress={() => { setNavOpen(false); router.push('/remote'); }} />
+              {remembered ? <NavItem s={s} t={t} icon="lock" label="Forget my PIN" onPress={() => { setNavOpen(false); forgetPin(); }} /> : null}
+              <View style={s.navDivider} />
+              <Text style={s.navFoot}>Connections go through iCloud, so they work on Wi-Fi that blocks other remote apps. A PIN protects every session.</Text>
+            </View>
+            <Pressable style={s.flex} onPress={() => setNavOpen(false)} />
+          </View>
+        </Modal>
 
         {/* ---------- PIN dialog ---------- */}
         <Modal visible={!!pinFor} transparent animationType="fade" onRequestClose={() => setPinFor(null)}>
@@ -953,7 +972,16 @@ export default function ICloudRemoteScreen() {
           </Pressable>
 
           {device === 'pc' ? (
-            <Section s={s} t={t} title="Display" open={secOpen.display} onToggle={() => toggleSec('display')}>
+            <Section s={s} t={t} title="Session options" open={secOpen.display} onToggle={() => toggleSec('display')}>
+              <View style={s.segWrap}>
+                <Pressable style={[s.segBtn, zoom <= 1.01 && s.segOn]} onPress={() => applyZP(1, 0, 0)}><Text style={[s.segTxt, zoom <= 1.01 && { color: '#fff' }]}>Scale to fit</Text></Pressable>
+                <Pressable style={[s.segBtn, zoom > 1.01 && s.segOn]} onPress={() => {
+                  const f = frameRef.current; const bw = box.current.w, bh = box.current.h;
+                  const sc = f && f.w ? Math.min(bw / f.w, bh / f.h) : 0.5;
+                  applyZP(Math.min(MAX_ZOOM, Math.max(1.01, 1 / sc)), 0, 0);
+                }}><Text style={[s.segTxt, zoom > 1.01 && { color: '#fff' }]}>Original size</Text></Pressable>
+              </View>
+              <Text style={s.miniHead}>Display mode</Text>
               {PC_MODES.map(([m, label, hint]) => (
                 <Pressable key={m} style={s.radioRow} onPress={() => { choosePcMode(m); showToast(`${label} mode`, 'wait'); }}>
                   <View style={[s.radio, mode === m && s.radioOn]}>{mode === m ? <View style={s.radioDot} /> : null}</View>
@@ -964,13 +992,6 @@ export default function ICloudRemoteScreen() {
                 </Pressable>
               ))}
               {qualityRow()}
-              <Text style={s.miniHead}>Screens</Text>
-              <View style={s.chipGrid}>
-                {[['0', 'Screen 1'], ['1', 'Screen 2'], ['2', 'Screen 3'], ['full', 'All screens']].map(([v, label]) => (
-                  <Pressable key={v} style={s.chip} onPress={() => announce('view', { text: v }, label)}><Text style={s.chipTxt}>{label}</Text></Pressable>
-                ))}
-                <Pressable style={s.chip} onPress={() => announce('view', {}, 'Next screen')}><Text style={s.chipTxt}>Next</Text></Pressable>
-              </View>
               <Row s={s} icon="refresh" label={isSuper ? 'Restart Super' : isVideo ? 'Restart video' : isTurbo ? 'Repaint screen' : 'Refresh now'}
                 onPress={() => (isSuper ? restartSuper() : isVideo ? announce('vr', {}, 'Restarting video') : isTurbo ? announce('tr', {}, 'Repainting') : announce('shot', {}, 'Refreshing'))} />
               {mode === 'computer' ? <Row s={s} icon="eye" label="HD boost" hint="One extra-sharp frame" onPress={() => announce('hd', {}, 'HD boost')} /> : null}
@@ -1008,6 +1029,9 @@ export default function ICloudRemoteScreen() {
               <Pressable style={[s.segBtn, precision && s.segOn]} onPress={() => setPrecision(true)}><Ico name="trackpad" size={16} color={precision ? '#fff' : t.label} /><Text style={[s.segTxt, precision && { color: '#fff' }]}>Trackpad</Text></Pressable>
             </View>
             <Text style={s.rowHint}>{precision ? 'Drag anywhere to move the pointer finely; tap clicks where the pointer is.' : 'Tap where you want to click; hold to right-click; drag moves the pointer.'}</Text>
+            <Row s={s} icon="keyboard" label="Press Ctrl+Shift+Esc" hint="Opens Task Manager" onPress={() => announce('key', { text: 'TASKMGR' }, 'Ctrl+Shift+Esc')} />
+            <Row s={s} icon="screens" label="Press PrtScn" onPress={() => announce('key', { text: 'PRINTSCREEN' }, 'PrtScn')} />
+            <Row s={s} icon="settings" label="Key mappings…" hint="Every key and shortcut" onPress={drawerDo(() => setKeysOpen(true))} />
             <Row s={s} icon="hand" label="Drag mode" hint="A drag holds the mouse button (select, move windows)" right={<Switch value={dragMode} onValueChange={setDragMode} />} />
             <Row s={s} icon="menu" label="Show action button" right={<Switch value={fabShown} onValueChange={setFabShown} />} />
             <Row s={s} icon="keyboard" label="Show keyboard" onPress={drawerDo(openKeyboard)} />
@@ -1021,16 +1045,25 @@ export default function ICloudRemoteScreen() {
             </View>
           </Section>
 
-          <Section s={s} t={t} title="Keys & shortcuts" open={secOpen.keys} onToggle={() => toggleSec('keys')}>
+          {device === 'pc' ? (
+            <Section s={s} t={t} title="Displays" open={secOpen.displays} onToggle={() => toggleSec('displays')}>
+              {[['0', 'Display 1'], ['1', 'Display 2'], ['2', 'Display 3'], ['full', 'All displays']].map(([v, label]) => (
+                <Row key={v} s={s} icon={v === 'full' ? 'screens' : 'monitor'} label={label} onPress={() => announce('view', { text: v }, label)} />
+              ))}
+              <Row s={s} icon="chevR" label="Next display" onPress={() => announce('view', {}, 'Next display')} />
+            </Section>
+          ) : null}
+
+          <Section s={s} t={t} title="Shortcuts" open={secOpen.keys} onToggle={() => toggleSec('keys')}>
             <View style={s.chipGrid}>
-              {[['Task Manager', 'TASKMGR'],['Win', 'WIN'], ['Alt+Tab', 'ALTTAB'], ['Esc', 'ESC'], ['Undo', 'CTRL+Z'], ['Redo', 'CTRL+Y'], ['Copy', 'CTRL+C'], ['Paste', 'CTRL+V'], ['Select all', 'CTRL+A'], ['Save', 'CTRL+S'], ['Find', 'CTRL+F'], ['Show desktop', 'WIN+D']].map(([label, name]) => (
+              {[['Win', 'WIN'], ['Alt+Tab', 'ALTTAB'], ['Esc', 'ESC'], ['Undo', 'CTRL+Z'], ['Redo', 'CTRL+Y'], ['Copy', 'CTRL+C'], ['Paste', 'CTRL+V'], ['Select all', 'CTRL+A'], ['Save', 'CTRL+S'], ['Find', 'CTRL+F'], ['Show desktop', 'WIN+D']].map(([label, name]) => (
                 <Pressable key={name} style={s.chip} onPress={() => announce('key', { text: name }, label)}><Text style={s.chipTxt}>{label}</Text></Pressable>
               ))}
             </View>
             <Row s={s} icon="keyboard" label="All keys…" onPress={drawerDo(() => setKeysOpen(true))} />
           </Section>
 
-          <Section s={s} t={t} title="Help & diagnostics" open={secOpen.more} onToggle={() => toggleSec('more')}>
+          <Section s={s} t={t} title="Support" open={secOpen.more} onToggle={() => toggleSec('more')}>
             <Text style={s.rowHint}>Tap = click · double-tap = double-click · hold = right-click · drag = move · pinch = zoom · two fingers = pan.</Text>
             {r.connected && !r.signedIn ? <Row s={s} icon="lock" label="Sign in to control" onPress={drawerDo(r.beginSignIn)} /> : null}
             <Row s={s} icon="log" label="Error log" onPress={drawerDo(() => setLogOpen(true))} />
@@ -1180,6 +1213,14 @@ export default function ICloudRemoteScreen() {
   }
 }
 
+function NavItem({ s, t, icon, label, active, onPress }) {
+  return (
+    <Pressable onPress={onPress} style={({ pressed }) => [s.navItem, active && s.navItemOn, pressed && { opacity: 0.7 }]}>
+      <Ico name={icon} size={20} color={active ? (t.dark ? '#8AB4F8' : ACCENT) : t.label2} />
+      <Text style={[s.navItemTxt, active && { color: t.dark ? '#8AB4F8' : ACCENT, fontWeight: '600' }]}>{label}</Text>
+    </Pressable>
+  );
+}
 function Section({ s, t, title, open, onToggle, children }) {
   return (
     <View style={s.section}>
@@ -1263,6 +1304,23 @@ const styles = (t) => {
     devStatusRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 3 },
     devDot: { width: 8, height: 8, borderRadius: 4 },
     devStatus: { fontSize: 13, color: t.label2, flexShrink: 1 },
+    avatar: { width: 32, height: 32, borderRadius: 16, backgroundColor: '#5F6368', alignItems: 'center', justifyContent: 'center', marginLeft: 4 },
+    avatarTxt: { color: '#fff', fontSize: 14, fontWeight: '600' },
+    thisDevice: { flexDirection: 'row', alignItems: 'center', gap: 14, padding: 16 },
+    tileGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 14 },
+    tile: { backgroundColor: surface, borderRadius: 12, overflow: 'hidden', borderWidth: StyleSheet.hairlineWidth, borderColor: t.dark ? '#3C4043' : '#DADCE0' },
+    tileArt: { height: 104, alignItems: 'center', justifyContent: 'center' },
+    tileText: { paddingHorizontal: 14, paddingVertical: 12, gap: 3 },
+    navBackdropRow: { flex: 1, flexDirection: 'row', backgroundColor: 'rgba(0,0,0,0.4)' },
+    nav: { width: 300, maxWidth: '82%', backgroundColor: surface, paddingHorizontal: 10 },
+    navHead: { paddingHorizontal: 14, paddingBottom: 16, gap: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: t.dark ? '#3C4043' : '#E8EAED', marginBottom: 8 },
+    navTitle: { fontSize: 18, fontWeight: '500', color: t.label, marginTop: 10 },
+    navSub: { fontSize: 13, color: t.label2 },
+    navItem: { flexDirection: 'row', alignItems: 'center', gap: 18, paddingHorizontal: 16, paddingVertical: 13, borderRadius: 999 },
+    navItemOn: { backgroundColor: t.dark ? 'rgba(138,180,248,0.16)' : '#E8F0FE' },
+    navItemTxt: { fontSize: 15, color: t.label },
+    navDivider: { height: StyleSheet.hairlineWidth, backgroundColor: t.dark ? '#3C4043' : '#E8EAED', marginVertical: 10 },
+    navFoot: { fontSize: 12, color: t.label3, lineHeight: 17, paddingHorizontal: 16 },
     listNote: { color: t.label3, fontSize: 12, lineHeight: 17, marginTop: 10, marginHorizontal: 6 },
     infoCard: { flexDirection: 'row', gap: 12, alignItems: 'flex-start', backgroundColor: surface, borderRadius: 12, padding: 14, marginTop: 18, borderWidth: StyleSheet.hairlineWidth, borderColor: t.dark ? '#3C4043' : '#DADCE0' },
     infoTxt: { flex: 1, color: t.label2, fontSize: 13, lineHeight: 19 },
@@ -1310,7 +1368,7 @@ const styles = (t) => {
     zoomChip: { position: 'absolute', left: 12, flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'rgba(32,33,36,0.85)', borderRadius: 999, paddingHorizontal: 11, paddingVertical: 6 },
     zoomChipTxt: { color: '#fff', fontSize: 12, fontWeight: '600' },
     edgeTabWrap: { position: 'absolute', right: 0 },
-    edgeTab: { width: 22, height: 56, borderTopLeftRadius: 10, borderBottomLeftRadius: 10, backgroundColor: 'rgba(32,33,36,0.8)', alignItems: 'center', justifyContent: 'center' },
+    edgeTab: { width: 22, height: 56, borderTopLeftRadius: 10, borderBottomLeftRadius: 10, backgroundColor: ACCENT, alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 4, elevation: 4 },
     fabWrap: { position: 'absolute', alignItems: 'flex-end', gap: 14 },
     fab: { width: 56, height: 56, borderRadius: 28, backgroundColor: ACCENT, alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 8, shadowOffset: { width: 0, height: 4 }, elevation: 8 },
     miniFabRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginRight: 6 },
