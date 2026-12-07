@@ -248,6 +248,11 @@ export default function ICloudRemoteScreen() {
   }, [drawerOpen, drawerAnim]);
   const [fabOpen, setFabOpen] = useState(false);
   const [fabShown, setFabShown] = useState(true);
+  const [typeBarOn, setTypeBarOn] = useState(true);   // the always-there typing bar at the bottom of a session
+  const [barText, setBarText] = useState('');
+  const [barFocused, setBarFocused] = useState(false);
+  useEffect(() => { AsyncStorage.getItem('rc_typebar_v1').then((v) => { if (v === 'off') setTypeBarOn(false); }).catch(() => {}); }, []);
+  const changeTypeBar = useCallback((on) => { setTypeBarOn(on); AsyncStorage.setItem('rc_typebar_v1', on ? 'on' : 'off').catch(() => {}); }, []);
   const [secOpen, setSecOpen] = useState({ display: true, input: true, displays: false, keys: false, web: true, more: false });
   const toggleSec = (k) => setSecOpen((o) => ({ ...o, [k]: !o[k] }));
   const [kbOpen, setKbOpen] = useState(false);       // "Type text" sheet
@@ -861,6 +866,29 @@ export default function ICloudRemoteScreen() {
         ) : null}
       </View>
 
+      {/* ---------- typing bar: always at the bottom, you see what you write before it goes to the PC ---------- */}
+      {typeBarOn ? (
+        <View style={[s.typeBar, { paddingBottom: barFocused && kbHeight > 0 && Platform.OS === 'ios' ? kbHeight + 6 : insets.bottom + 6, paddingLeft: insets.left + 8, paddingRight: insets.right + 8 }]}>
+          <Pressable style={s.typeIconBtn} onPress={() => { tap(); fire('key', { text: 'BACKSPACE' }, null, { label: 'Backspace' }); }} hitSlop={6}>
+            <Ico name="backspace" size={21} color="#E8EAED" />
+          </Pressable>
+          <TextInput
+            style={s.typeInput} value={barText} onChangeText={setBarText}
+            onFocus={() => { setBarFocused(true); setFabOpen(false); }} onBlur={() => setBarFocused(false)}
+            placeholder="Type to your PC…" placeholderTextColor="#9AA0A6"
+            autoCapitalize="none" autoCorrect={false} spellCheck={false} returnKeyType="send" blurOnSubmit={false} keyboardAppearance="dark"
+            onSubmitEditing={() => { if (barText) fire('type', { text: barText }, null, { label: 'Typing' }); fire('key', { text: 'ENTER' }, null, { label: 'Enter' }); setBarText(''); }}
+          />
+          <Pressable style={[s.typeSendBtn, !barText && { opacity: 0.45 }]} disabled={!barText}
+            onPress={() => { tap(); fire('type', { text: barText }, null, { label: 'Typing' }); setBarText(''); }}>
+            <Text style={s.typeSendTxt}>Send</Text>
+          </Pressable>
+          <Pressable style={s.typeEnterBtn} onPress={() => { tap(); if (barText) fire('type', { text: barText }, null, { label: 'Typing' }); fire('key', { text: 'ENTER' }, null, { label: 'Enter' }); setBarText(''); }}>
+            <Ico name="enter" size={20} color="#fff" />
+          </Pressable>
+        </View>
+      ) : null}
+
       {/* ---------- connecting / no picture ---------- */}
       {showOverlay ? (
         <View style={s.connectOverlay} pointerEvents="box-none">
@@ -908,7 +936,7 @@ export default function ICloudRemoteScreen() {
 
       {/* ---------- floating action button ---------- */}
       {fabShown && !kbActive && !drawerOpen ? (
-        <Animated.View style={[s.fabWrap, { bottom: insets.bottom + 18, right: insets.right + 18, opacity: fabOpen ? 1 : chromeOpacity }]} pointerEvents="box-none">
+        <Animated.View style={[s.fabWrap, { bottom: typeBarOn ? (barFocused && kbHeight > 0 && Platform.OS === 'ios' ? kbHeight : insets.bottom) + 74 : insets.bottom + 18, right: insets.right + 18, opacity: fabOpen ? 1 : chromeOpacity }]} pointerEvents="box-none">
           {fabOpen ? (
             <>
               <MiniFab s={s} icon="settings" label="Session options" onPress={() => { setFabOpen(false); setDrawerOpen(true); }} />
@@ -1033,7 +1061,8 @@ export default function ICloudRemoteScreen() {
             <Row s={s} icon="screens" label="Press PrtScn" onPress={() => announce('key', { text: 'PRINTSCREEN' }, 'PrtScn')} />
             <Row s={s} icon="settings" label="Key mappings…" hint="Every key and shortcut" onPress={drawerDo(() => setKeysOpen(true))} />
             <Row s={s} icon="hand" label="Drag mode" hint="A drag holds the mouse button (select, move windows)" right={<Switch value={dragMode} onValueChange={setDragMode} />} />
-            <Row s={s} icon="menu" label="Show action button" right={<Switch value={fabShown} onValueChange={setFabShown} />} />
+            <Row s={s} icon="keyboard" label="Typing bar at the bottom" hint="See what you write before it goes to the PC" right={<Switch value={typeBarOn} onValueChange={changeTypeBar} />} />
+            <Row s={s} icon="menu" label="Show action button"right={<Switch value={fabShown} onValueChange={setFabShown} />} />
             <Row s={s} icon="keyboard" label="Show keyboard" onPress={drawerDo(openKeyboard)} />
             <Row s={s} icon="enter" label="Type text…" hint="Write a whole line, then send it" onPress={drawerDo(() => setKbOpen(true))} />
             <View style={s.chipGrid}>
@@ -1375,6 +1404,12 @@ const styles = (t) => {
     miniFab: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#fff', alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 6, shadowOffset: { width: 0, height: 3 }, elevation: 6 },
     miniFabLabel: { backgroundColor: 'rgba(32,33,36,0.9)', borderRadius: 6, paddingHorizontal: 9, paddingVertical: 5 },
     miniFabLabelTxt: { color: '#fff', fontSize: 13, fontWeight: '500' },
+    typeBar: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingTop: 8, backgroundColor: '#202124', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#3C4043' },
+    typeIconBtn: { width: 42, height: 40, borderRadius: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: '#3C4043' },
+    typeInput: { flex: 1, minWidth: 0, height: 40, color: '#fff', fontSize: 16, paddingHorizontal: 12, borderRadius: 8, backgroundColor: '#303134', borderWidth: 1, borderColor: '#5F6368' },
+    typeSendBtn: { height: 40, paddingHorizontal: 14, borderRadius: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: '#3C4043' },
+    typeSendTxt: { color: '#E8EAED', fontSize: 15, fontWeight: '600' },
+    typeEnterBtn: { width: 48, height: 40, borderRadius: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: ACCENT },
     hiddenInput: { position: 'absolute', left: -1000, top: 0, width: 10, height: 10, opacity: 0 },
     keyRow: { position: 'absolute', left: 0, right: 0, flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(32,33,36,0.97)', paddingVertical: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#3C4043' },
     keyRowInner: { gap: 6, paddingRight: 6, alignItems: 'center' },
