@@ -24,8 +24,8 @@ import { loadLook, saveLook } from '../../components/gamesLook';
 import { docPageHtml } from '../../components/gamesDocPage';
 import { tabBarBase } from '../../components/tabBarStyle';
 
-let HUB = null;
-try { HUB = require('../../generated/games-hub.generated'); } catch (e) { HUB = null; }
+let HUB = null, HUB_ERR = null;
+try { HUB = require('../../generated/games-hub.generated'); } catch (e) { HUB = null; HUB_ERR = String((e && e.message) || e); }
 
 const BG = '#121214';
 const DOC_BG = '#f9fbfd';   // the Doc's top bar colour, also behind the status bar in the doc look
@@ -131,6 +131,7 @@ export default function GamesScreen() {
       <View style={styles.missing}>
         <Text style={styles.missingTitle}>Games</Text>
         <Text style={styles.missingText}>The games are not included in this build.</Text>
+        {HUB_ERR ? <Text style={styles.missingText}>{HUB_ERR}</Text> : null}
       </View>
     );
   }

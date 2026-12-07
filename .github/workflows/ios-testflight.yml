@@ -33,22 +33,11 @@ jobs:
       RC_CK_ENV: ${{ secrets.RC_CK_ENV }}
       RC_HOST_ID: ${{ secrets.RC_HOST_ID }}
       RC_PIN: ${{ secrets.RC_PIN }}   # the Remote PIN; only its salted hash ends up in the app (app.config.js)
+      # The Drive API key for the Games tab — see scripts/build-games-tab.mjs's CI fallback path.
+      # Never printed; GitHub redacts secret values from logs automatically.
+      ARCADE_DRIVE_KEY: ${{ secrets.ARCADE_DRIVE_KEY }}
     steps:
       - uses: actions/checkout@v4
-
-      # generated/games-hub.generated.js holds the Drive key + file ids for the Games tab and is
-      # git-ignored (this repo is public) — it only exists on the machine that ran
-      # scripts/build-games-tab.mjs. games.js already has a runtime fallback (HUB = null, "games
-      # not included") for when this module has no real data, but Metro resolves a static
-      # require() at BUNDLE time, so a missing file fails the whole build before that fallback
-      # ever runs. This stub carries no secret — it's the same null the runtime fallback expects —
-      # it just has to exist so Metro can resolve the require() on a clean checkout.
-      - name: Stub the Games-tab data module if the real one wasn't generated
-        run: |
-          mkdir -p generated
-          if [ ! -f generated/games-hub.generated.js ]; then
-            echo 'module.exports = null;' > generated/games-hub.generated.js
-          fi
 
       - uses: maxim-lobanov/setup-xcode@v1
         with:
@@ -61,6 +50,17 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      # generated/games-hub.generated.js holds the Drive key + file ids for the Games tab and is
+      # git-ignored (this repo is public), so a clean checkout never has it. This script's CI path
+      # (no ../arcade-gas sibling folder) rebuilds a REAL one from the committed, secret-free
+      # scripts/arcade-hub-mirror/ + the ARCADE_DRIVE_KEY secret — no OTA needed afterward for the
+      # Games tab to work, including on networks where Expo's own update servers aren't reachable.
+      # Icons are skipped in this path (the raw icon images aren't mirrored into the public repo);
+      # every game still lists, plays, downloads and fullscreens, just without a thumbnail. If the
+      # secret isn't set yet, the script falls back to the old HUB=null stub instead of failing.
+      - name: Build the Games-tab data
+        run: node scripts/build-games-tab.mjs
 
       - name: Apply native patches (expo-nearby-connections fix)
         run: npx --yes patch-package

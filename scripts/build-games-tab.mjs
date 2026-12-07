@@ -20,19 +20,54 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, '..');
 const SRC = path.join(ROOT, '..', 'arcade-gas');
-const KEY = fs.readFileSync(path.join(ROOT, '..', 'arcade-drive', 'api-key.txt'), 'utf8').trim();
-const OUT_DIR = path.join(ROOT, 'generated');
-// The "Google Doc" look checks the pass the way the real Doc's script does: the same salted hash (never the pass itself) from
-// ../arcade-doc/Code.gs. The Doc's address is shown when you tap the Safari address bar (../arcade-doc/doc-url.txt, optional).
 const DOC_SRC = path.join(ROOT, '..', 'arcade-doc');
-const docCode = fs.readFileSync(path.join(DOC_SRC, 'Code.gs'), 'utf8');
-const PASS_SALT = (/var SALT = '([0-9a-f]+)'/.exec(docCode) || [])[1];
-const PASS_HASH = (/var DEFAULT_HASH = '([0-9a-f]{64})'/.exec(docCode) || [])[1];
-if (!PASS_SALT || !PASS_HASH) throw new Error('could not read SALT / DEFAULT_HASH from ../arcade-doc/Code.gs');
-const DOC_URL = fs.existsSync(path.join(DOC_SRC, 'doc-url.txt')) ? fs.readFileSync(path.join(DOC_SRC, 'doc-url.txt'), 'utf8').trim() : '';
 const ICON_PX = 112;
 
-let html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8');
+// Two ways to get the (secret-bearing) inputs, so a CI runner — which never has the sibling
+// ../arcade-gas, ../arcade-drive, ../arcade-doc folders this script normally reads from — can
+// still produce a REAL generated page instead of the HUB=null stub:
+//   - local dev (this machine): read the real sibling folders exactly as before, AND refresh a
+//     secret-free MIRROR of them under scripts/arcade-hub-mirror/ (committed — the Drive key is
+//     replaced with a placeholder there, swapped back in wherever it's read).
+//   - CI: no sibling folders exist, so fall back to that committed mirror + the real key from the
+//     ARCADE_DRIVE_KEY GitHub secret (never committed, never logged).
+const OUT_DIR = path.join(ROOT, 'generated');
+const PLACEHOLDER_KEY = '__ARCADE_DRIVE_KEY__';
+const MIRROR_DIR = path.join(ROOT, 'scripts', 'arcade-hub-mirror');
+const haveLocalSource = fs.existsSync(path.join(SRC, 'index.html'));
+
+let html, driveIds, PASS_SALT, PASS_HASH, DOC_URL, KEY, REAL_KEY_FOR_SWAP;
+
+if (haveLocalSource) {
+  KEY = fs.readFileSync(path.join(ROOT, '..', 'arcade-drive', 'api-key.txt'), 'utf8').trim();
+  html = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8');
+  driveIds = JSON.parse(fs.readFileSync(path.join(SRC, 'drive-ids.json'), 'utf8'));
+  // The "Google Doc" look checks the pass the way the real Doc's script does: the same salted hash
+  // (never the pass itself) from ../arcade-doc/Code.gs. The Doc's address is shown when you tap the
+  // Safari address bar (../arcade-doc/doc-url.txt, optional).
+  const docCode = fs.readFileSync(path.join(DOC_SRC, 'Code.gs'), 'utf8');
+  PASS_SALT = (/var SALT = '([0-9a-f]+)'/.exec(docCode) || [])[1];
+  PASS_HASH = (/var DEFAULT_HASH = '([0-9a-f]{64})'/.exec(docCode) || [])[1];
+  if (!PASS_SALT || !PASS_HASH) throw new Error('could not read SALT / DEFAULT_HASH from ../arcade-doc/Code.gs');
+  DOC_URL = fs.existsSync(path.join(DOC_SRC, 'doc-url.txt')) ? fs.readFileSync(path.join(DOC_SRC, 'doc-url.txt'), 'utf8').trim() : '';
+  if (!html.includes(KEY)) throw new Error('the Drive key from arcade-drive/api-key.txt was not found in arcade-gas/index.html — mirror refresh would commit the real key, refusing');
+  REAL_KEY_FOR_SWAP = KEY;
+
+  // Refresh the secret-free mirror for CI's benefit — written every local run so it can never drift
+  // far from the real source, and the real key is replaced before anything touches disk.
+  fs.mkdirSync(MIRROR_DIR, { recursive: true });
+  fs.writeFileSync(path.join(MIRROR_DIR, 'index.html'), html.split(KEY).join(PLACEHOLDER_KEY));
+  fs.writeFileSync(path.join(MIRROR_DIR, 'drive-ids.json'), JSON.stringify(driveIds));
+  fs.writeFileSync(path.join(MIRROR_DIR, 'doc-meta.json'), JSON.stringify({ passSalt: PASS_SALT, passHash: PASS_HASH, docUrl: DOC_URL }));
+} else {
+  KEY = process.env.ARCADE_DRIVE_KEY || '';
+  if (!KEY) { console.log('No ../arcade-gas and no ARCADE_DRIVE_KEY — writing the null stub.'); fs.mkdirSync(path.join(ROOT, 'generated'), { recursive: true }); fs.writeFileSync(path.join(ROOT, 'generated', 'games-hub.generated.js'), 'module.exports = null;\n'); process.exit(0); }
+  html = fs.readFileSync(path.join(MIRROR_DIR, 'index.html'), 'utf8').split(PLACEHOLDER_KEY).join(KEY);
+  driveIds = JSON.parse(fs.readFileSync(path.join(MIRROR_DIR, 'drive-ids.json'), 'utf8'));
+  const meta = JSON.parse(fs.readFileSync(path.join(MIRROR_DIR, 'doc-meta.json'), 'utf8'));
+  PASS_SALT = meta.passSalt; PASS_HASH = meta.passHash; DOC_URL = meta.docUrl;
+  REAL_KEY_FOR_SWAP = KEY;
+}
 
 // --- the hub's own list of games ---------------------------------------------------------------------------------
 const gStart = html.indexOf('const GAMES=');
@@ -40,7 +75,6 @@ const gEnd = html.indexOf('], ICON_PARTS=', gStart);
 const iconEnd = html.indexOf('];', gEnd + 14);
 if (gStart < 0 || gEnd < 0 || iconEnd < 0) throw new Error('could not find the games list in the hub page');
 const GAMES = JSON.parse(html.slice(gStart + 'const GAMES='.length, gEnd + 1));
-const driveIds = JSON.parse(fs.readFileSync(path.join(SRC, 'drive-ids.json'), 'utf8'));          // part file name -> Drive id
 const nameOfId = Object.fromEntries(Object.entries(driveIds).map(([name, id]) => [id, name]));
 
 // --- every file is checked against Drive with the app's own key: the size Drive reports is what the phone will check its
@@ -75,28 +109,35 @@ if (dropped.length) {
 for (const id of Object.keys(partBytes)) if (!GAMES.some((g) => (g.parts || []).includes(id))) delete partBytes[id];
 const totalBytes = Object.values(partBytes).reduce((a, b) => a + b, 0);
 
-// --- small icons ---------------------------------------------------------------------------------------------------------
-const iconSource = {};
-for (const file of fs.readdirSync(path.join(SRC, 'parts')).filter((f) => /^icons-\d+\.json$/.test(f))) {
-  Object.assign(iconSource, JSON.parse(fs.readFileSync(path.join(SRC, 'parts', file), 'utf8')));
-}
-const vexIcons = path.join(SRC, 'parts-vex', 'icons-vex.json');
-if (fs.existsSync(vexIcons)) Object.assign(iconSource, JSON.parse(fs.readFileSync(vexIcons, 'utf8')));
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'games-icons-'));
+// --- small icons -----------------------------------------------------------------------------------------------------
+// The raw icon images (data URIs, many MB, arguably game box art) only live in ../arcade-gas/parts — not mirrored
+// into the public repo (unlike the hub page/game list/ids, which are just logic and identifiers). A CI build with
+// no local source skips icons entirely: every game still plays, lists, downloads and fullscreens, just without a
+// thumbnail — a much better outcome than the whole tab being missing.
 const icons = {};
-let missingIcons = 0;
-for (const game of GAMES) {
-  const uri = iconSource[game.slug];
-  if (!uri || !/^data:image\//.test(uri)) { if (!game.external) missingIcons++; continue; }
-  const input = path.join(tmp, game.slug + '.in');
-  const output = path.join(tmp, game.slug + '.webp');
-  fs.writeFileSync(input, Buffer.from(uri.split(',')[1], 'base64'));
-  try {
-    execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', input, '-vf', `scale=${ICON_PX}:${ICON_PX}:force_original_aspect_ratio=increase,crop=${ICON_PX}:${ICON_PX}`, '-c:v', 'libwebp', '-quality', '68', output], { stdio: 'pipe' });
-    icons[game.slug] = 'data:image/webp;base64,' + fs.readFileSync(output).toString('base64');
-  } catch (err) { missingIcons++; }
+let missingIcons = GAMES.length;
+if (haveLocalSource) {
+  const iconSource = {};
+  for (const file of fs.readdirSync(path.join(SRC, 'parts')).filter((f) => /^icons-\d+\.json$/.test(f))) {
+    Object.assign(iconSource, JSON.parse(fs.readFileSync(path.join(SRC, 'parts', file), 'utf8')));
+  }
+  const vexIcons = path.join(SRC, 'parts-vex', 'icons-vex.json');
+  if (fs.existsSync(vexIcons)) Object.assign(iconSource, JSON.parse(fs.readFileSync(vexIcons, 'utf8')));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'games-icons-'));
+  missingIcons = 0;
+  for (const game of GAMES) {
+    const uri = iconSource[game.slug];
+    if (!uri || !/^data:image\//.test(uri)) { if (!game.external) missingIcons++; continue; }
+    const input = path.join(tmp, game.slug + '.in');
+    const output = path.join(tmp, game.slug + '.webp');
+    fs.writeFileSync(input, Buffer.from(uri.split(',')[1], 'base64'));
+    try {
+      execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', input, '-vf', `scale=${ICON_PX}:${ICON_PX}:force_original_aspect_ratio=increase,crop=${ICON_PX}:${ICON_PX}`, '-c:v', 'libwebp', '-quality', '68', output], { stdio: 'pipe' });
+      icons[game.slug] = 'data:image/webp;base64,' + fs.readFileSync(output).toString('base64');
+    } catch (err) { missingIcons++; }
+  }
+  fs.rmSync(tmp, { recursive: true, force: true });
 }
-fs.rmSync(tmp, { recursive: true, force: true });
 // an online game keeps the icon it was given as an address (it is a hotlink, not a stored file)
 for (const game of GAMES) if (game.external && typeof game.icon === 'string') icons[game.slug] = game.icon;
 
