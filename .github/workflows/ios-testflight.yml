@@ -32,6 +32,7 @@ jobs:
       RC_ROOM: ${{ secrets.RC_ROOM }}
       RC_CK_ENV: ${{ secrets.RC_CK_ENV }}
       RC_HOST_ID: ${{ secrets.RC_HOST_ID }}
+      RC_PIN: ${{ secrets.RC_PIN }}   # the Remote PIN; only its salted hash ends up in the app (app.config.js)
     steps:
       - uses: actions/checkout@v4
 
