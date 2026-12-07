@@ -118,6 +118,19 @@ async function backendWriteCmd(cfg, plain) {
   return resp;
 }
 
+// Device list: the PC bridge writes a tiny heartbeat record hb-<ROOM> every 20-45s (icloud-agent.js). Returns
+// { [room]: { at, host, agent } } for the rooms that have one; `at` is the PC's own clock (ms).
+export async function lookupHosts(cfg, rooms) {
+  const recs = await backendLookup(cfg, rooms.map((r) => `hb-${r}`));
+  const out = {};
+  for (const rec of recs || []) {
+    const room = String(rec.name || '').replace(/^hb-/, '');
+    let info = {}; try { info = JSON.parse(rec.jpeg || '{}'); } catch (e) { info = {}; }
+    out[room] = { at: rec.ts || info.at || 0, host: info.host || '', agent: info.agent !== false, monitors: info.monitors || 1 };
+  }
+  return out;
+}
+
 export function newRoom() {
   const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
   let s = ''; for (let i = 0; i < 6; i++) s += a[Math.floor(Math.random() * a.length)];

@@ -1,19 +1,38 @@
+// iCloud Remote — laid out like a remote-desktop app: a device list ("Remote devices", Online/Offline from the PC
+// bridge's heartbeat) → a PIN → a full-screen session with nothing on it but the picture, a floating action button
+// (keyboard · trackpad/touch · options) and a right-hand "Session options" drawer whose sections all collapse.
+// Every older feature is still here — modes, quality, screens, keys, zoom/pan, precision, drag, web tabs, log,
+// network test, settings, Apple sign-in — just moved into the drawer.
 import React, { useRef, useState, useCallback, useEffect } from 'react';
 import {
-  View, Text, Pressable, TextInput, ScrollView, StyleSheet, Image, PanResponder, Modal,
-  KeyboardAvoidingView, Platform, ActivityIndicator, useWindowDimensions, Animated,
+  View, Text, Pressable, TextInput, ScrollView, StyleSheet, Image, PanResponder, Modal, Keyboard, Switch,
+  KeyboardAvoidingView, Platform, ActivityIndicator, useWindowDimensions, Animated, Easing, useColorScheme,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import Svg, { Path } from 'react-native-svg';
-import { router } from 'expo-router';
+import { router, useNavigation, useFocusEffect } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
 import * as Clipboard from 'expo-clipboard';
 import * as Updates from 'expo-updates';
+import * as Haptics from 'expo-haptics';
+import Constants from 'expo-constants';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTheme } from '../../components/theme';
-import { useICloudRemote, newRoom } from '../../components/icloudClient';
+import { tabBarBase } from '../../components/tabBarStyle';
+import { useICloudRemote, newRoom, lookupHosts } from '../../components/icloudClient';
 import { hasAssetTest, nativeAssetWriteTest, nativeStringWriteTest } from '../../components/icloudNative';
+import { sha256Hex, PIN_SALT } from '../../components/sha256';
 import TurboCanvas from '../../components/TurboCanvas';
 import VideoCanvas from '../../components/VideoCanvas';
+
+const RC = (Constants.expoConfig && Constants.expoConfig.extra && Constants.expoConfig.extra.rc) || {};
+const BUILT_PIN_HASH = RC.pinHash || '';          // from RC_PIN at build/publish time (only the hash, never the PIN)
+const PIN_OK_KEY = 'rc_pin_remembered_v1';         // = the PIN hash when "Remember my PIN" was ticked
+const LOCAL_PIN_KEY = 'rc_local_pin_hash_v1';       // a PIN set on this device, used only if the build has none
+const LAST_MODE_KEY = 'rc_last_pc_mode_v1';
+const ACCENT = '#1A73E8';
+const ONLINE_MS = 150000;                           // heartbeat younger than this = Online
 
 // Captures the ckWebAuthToken whether CloudKit returns it in the URL or via postMessage.
 const CAPTURE_JS = `(function(){
@@ -23,44 +42,61 @@ const CAPTURE_JS = `(function(){
 }()); true;`;
 function tokenFromUrl(u) { const m = (u || '').match(/[?&#]ckWebAuthToken=([^&#]+)/); return m ? decodeURIComponent(m[1]) : null; }
 
-// Keys grouped for the panel: [label, name the PC agent understands]. Combos follow the proven
-// CTRL+C / ALTTAB patterns; the bridge upper-cases anything it doesn't alias, so new keys pass through.
+// Keys grouped for the Keys sheet: [label, name the PC agent understands]. agent.js parses any MOD+KEY combo.
 const KEY_GROUPS = [
   ['Basics', [['Enter', 'ENTER'], ['Backspace', 'BACKSPACE'], ['Tab', 'TAB'], ['Esc', 'ESC'], ['Delete', 'DELETE'], ['Space', 'SPACE']]],
   ['Arrows & nav', [['↑', 'UP'], ['↓', 'DOWN'], ['←', 'LEFT'], ['→', 'RIGHT'], ['Home', 'HOME'], ['End', 'END'], ['PgUp', 'PAGEUP'], ['PgDn', 'PAGEDOWN']]],
   ['Edit', [['Ctrl+C', 'CTRL+C'], ['Ctrl+V', 'CTRL+V'], ['Ctrl+X', 'CTRL+X'], ['Ctrl+Z', 'CTRL+Z'], ['Ctrl+Y', 'CTRL+Y'], ['Ctrl+A', 'CTRL+A'], ['Ctrl+S', 'CTRL+S'], ['Ctrl+F', 'CTRL+F']]],
   ['Windows', [['Win', 'WIN'], ['Win+D', 'WIN+D'], ['Win+E', 'WIN+E'], ['Win+L', 'WIN+L'], ['Alt+Tab', 'ALTTAB'], ['Alt+F4', 'ALT+F4'], ['Task Mgr', 'TASKMGR'], ['PrtSc', 'PRINTSCREEN']]],
-  ['Function', [['F2', 'F2'], ['F3', 'F3'], ['F5', 'F5'], ['F11', 'F11'], ['F12', 'F12']]],
+  ['Browser', [['New tab', 'CTRL+T'], ['Close tab', 'CTRL+W'], ['Reopen tab', 'CTRL+SHIFT+T'], ['Next tab', 'CTRL+TAB'], ['Reload', 'F5'], ['Address', 'CTRL+L'], ['Zoom +', 'CTRL+EQUAL'], ['Zoom −', 'CTRL+MINUS']]],
+  ['Function', [['F1', 'F1'], ['F2', 'F2'], ['F3', 'F3'], ['F4', 'F4'], ['F5', 'F5'], ['F11', 'F11'], ['F12', 'F12']]],
 ];
 const NAMES = { click: 'Click', dblclick: 'Double-click', rightclick: 'Right-click', move: 'Move', up: 'Drag', wheel: 'Scroll', type: 'Typing', key: 'Key', shot: 'Refresh', quality: 'Quality' };
-const PIC_LABEL = { fast: 'Fast (fastest)', clear: 'Clear (sharper)', text: 'Text (crisp code)' };
-const TQ_LABEL = { 0: 'Best (adapts to the link)', 2: 'Smooth (smaller, steadier)', 4: 'Fastest (smallest)' };
-const MARK_COLOR = { sending: '#0A84FF', sent: '#FF9F0A', unconfirmed: '#FF9F0A', done: '#30D158', failed: '#FF453B', timeout: '#FF453B' };
+const MARK_COLOR = { sending: '#1A73E8', sent: '#FF9F0A', unconfirmed: '#FF9F0A', done: '#30D158', failed: '#FF453B', timeout: '#FF453B' };
+const PC_MODES = [
+  ['turbo', 'Turbo', 'Sharp text, only changes are sent · best for most things'],
+  ['computer', 'Classic', 'Whole screenshots · most compatible'],
+  ['video', 'Video', 'H.264 stream · smoothest motion'],
+  ['hybrid', 'Hybrid', 'Smooth video with crisp text painted over it'],
+  ['super', 'Super', 'Its own channel · aims for 1080p / 15 fps'],
+];
+const Q_OPTS = [[0, 'Best'], [2, 'Smooth'], [4, 'Fastest']];
+const PIC_OPTS = [['fast', 'Fast'], ['clear', 'Clear'], ['text', 'Text']];
 
-// Clean line icons (24×24, stroke) — replaces every emoji so the UI reads like a real remote-desktop app,
-// not a panel of emoji. Each entry is one or more SVG path `d` strings, stroked (not filled).
+// 24×24 stroked line icons.
 const ICONS = {
   monitor: ['M3 5h18v11H3z', 'M9 20h6', 'M12 16v4'],
   bolt: ['M13 3 4 14h6l-1 7 9-11h-6z'],
   film: ['M4 4h16v16H4z', 'M4 9h16', 'M4 15h16', 'M9 4v16', 'M15 4v16'],
   globe: ['M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z', 'M3 12h18', 'M12 3c2.5 2.5 2.5 15 0 18', 'M12 3c-2.5 2.5-2.5 15 0 18'],
   keyboard: ['M3 6h18v12H3z', 'M7 10h.01', 'M11 10h.01', 'M15 10h.01', 'M7 14h10'],
+  kbdown: ['M3 4h18v10H3z', 'M7 8h.01', 'M11 8h.01', 'M15 8h.01', 'M9 18l3 3 3-3'],
   cursor: ['M5 3l5 16 2-6 6-2z'],
   hand: ['M8 11V5a1.5 1.5 0 0 1 3 0v5', 'M11 10V4a1.5 1.5 0 0 1 3 0v6', 'M14 10V6a1.5 1.5 0 0 1 3 0v8a6 6 0 0 1-6 6h-1a6 6 0 0 1-4.5-2L5 15a1.5 1.5 0 0 1 2.3-1.9L8 14'],
+  trackpad: ['M4 5h16v14H4z', 'M4 15h16', 'M12 15v4'],
   plus: ['M12 5v14', 'M5 12h14'],
   minus: ['M5 12h14'],
-  dots: ['M5 12h.01', 'M12 12h.01', 'M19 12h.01'],
+  dots: ['M12 5h.01', 'M12 12h.01', 'M12 19h.01'],
+  menu: ['M4 7h16', 'M4 12h16', 'M4 17h16'],
   screens: ['M3 5h12v9H3z', 'M9 18h4', 'M17 9h4v8h-6v-5'],
   refresh: ['M20 11a8 8 0 1 0-1 5', 'M20 5v6h-6'],
-  send: ['M4 12l16-7-7 16-2-7z'],
   enter: ['M20 6v5a3 3 0 0 1-3 3H5', 'M9 10l-4 4 4 4'],
-  back: ['M11 7l-5 5 5 5', 'M6 12h11a3 3 0 0 0 0-6h-2'],
   backspace: ['M9 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9L2 12z', 'M17 9l-5 6', 'M12 9l5 6'],
   chevL: ['M15 6l-6 6 6 6'],
   chevR: ['M9 6l6 6-6 6'],
+  chevD: ['M6 9l6 6 6-6'],
   close: ['M6 6l12 12', 'M18 6L6 18'],
   settings: ['M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z', 'M19 12a7 7 0 0 0-.1-1l2-1.6-2-3.4-2.3 1a7 7 0 0 0-1.7-1L16.5 3h-4l-.4 2.4a7 7 0 0 0-1.7 1l-2.3-1-2 3.4 2 1.6a7 7 0 0 0 0 2l-2 1.6 2 3.4 2.3-1a7 7 0 0 0 1.7 1l.4 2.4h4l.4-2.4a7 7 0 0 0 1.7-1l2.3 1 2-3.4-2-1.6a7 7 0 0 0 .1-1z'],
   check: ['M5 13l4 4 10-11'],
+  power: ['M12 3v9', 'M6.3 6.3a8 8 0 1 0 11.4 0'],
+  lock: ['M6 11h12v9H6z', 'M8 11V8a4 4 0 0 1 8 0v3'],
+  log: ['M5 4h14v16H5z', 'M8 8h8', 'M8 12h8', 'M8 16h5'],
+  gauge: ['M4 15a8 8 0 1 1 16 0', 'M12 15l4-5'],
+  info: ['M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z', 'M12 11v5', 'M12 8h.01'],
+  expand: ['M4 9V4h5', 'M20 9V4h-5', 'M4 15v5h5', 'M20 15v5h-5'],
+  scrollUp: ['M12 19V5', 'M6 11l6-6 6 6'],
+  scrollDown: ['M12 5v14', 'M6 13l6 6 6-6'],
+  eye: ['M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z'],
 };
 function Ico({ name, size = 20, color = '#fff', sw = 2 }) {
   const paths = ICONS[name] || [];
@@ -70,62 +106,170 @@ function Ico({ name, size = 20, color = '#fff', sw = 2 }) {
     </Svg>
   );
 }
-const MODE_ICON = { computer: 'monitor', turbo: 'bolt', video: 'film', hybrid: 'bolt', super: 'film', web: 'globe' };
 const shortErr = (s) => String(s || '').replace(/^CloudKit \d+:\s*/, '').slice(0, 70);
 const MAX_ZOOM = 6;
+const ago = (ms) => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 90) return 'just now';
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 36) return `${h} h ago`;
+  return `${Math.round(h / 24)} days ago`;
+};
+const tap = () => { if (Platform.OS !== 'web') Haptics.selectionAsync().catch(() => {}); };
+
+// Hidden-input typing: the field always holds one of two equal-length sentinels (they alternate so a reset always
+// re-renders); whatever is added is typed on the PC, whatever is deleted is a Backspace.
+const SENT_A = '________', SENT_B = '--------';
 
 export default function ICloudRemoteScreen() {
   const t = useTheme();
   const s = styles(t);
+  const dark = useColorScheme() === 'dark';
+  const navigation = useNavigation();
   const insets = useSafeAreaInsets();
-  const { height: winH } = useWindowDimensions();
-  const [mode, setMode] = useState('computer');   // 'computer' = your PC (classic) · 'turbo' = your PC (delta-tile engine, beta) · 'web' = the iCloud web browser (room WEB)
-  // All three ride CloudKit. Computer and Turbo are the SAME room (your PC) read two different ways; Web is the
-  // browser agent's room. Switching Computer <-> Turbo keeps the connection and just swaps the reader.
-  const [webVideoOn, setWebVideoOn] = useState(false);   // Web mode: H.264 video player (option) vs default screenshots
-  const r = useICloudRemote(mode === 'web' ? 'WEB' : null, true, mode === 'turbo', mode === 'video' || mode === 'hybrid' || (mode === 'web' && webVideoOn), mode === 'hybrid', mode === 'super');
+  const { width: winW, height: winH } = useWindowDimensions();
+
+  // ---------- where we are: device list → (PIN) → session ----------
+  const [phase, setPhase] = useState('list');        // 'list' | 'session'
+  const [device, setDevice] = useState('pc');        // 'pc' | 'web'
+  const [mode, setMode] = useState('turbo');         // computer | turbo | video | hybrid | super | web
+  const [webVideoOn, setWebVideoOn] = useState(false);
+  const inSession = phase === 'session';
+  const r = useICloudRemote(mode === 'web' ? 'WEB' : null, inSession, mode === 'turbo', mode === 'video' || mode === 'hybrid' || (mode === 'web' && webVideoOn), mode === 'hybrid', mode === 'super');
   const isTurbo = mode === 'turbo';
-  const isHybrid = mode === 'hybrid';                    // Video (smooth motion) + Turbo sharp stills painted over it
-  const isSuper = mode === 'super';                      // a SECOND, isolated CloudKit container dedicated to 1080p/15fps
+  const isHybrid = mode === 'hybrid';
+  const isSuper = mode === 'super';
   const isVideo = mode === 'video' || isHybrid;
-  const webVid = mode === 'web' && webVideoOn;           // showing the H.264 player inside Web mode
+  const webVid = mode === 'web' && webVideoOn;
   const usingVideo = isVideo || webVid || isSuper;
   const [vidPlaying, setVidPlaying] = useState(false);
   const onVidStat = useCallback((m) => {
     if (m.t === 'playing') setVidPlaying(true);
-    else if (m.t === 'err' || m.t === 'boot') { if (m.t === 'err' && m.m) r.pushLog && r.pushLog('error', 'video player: ' + m.m); }
+    else if (m.t === 'err' && m.m) r.pushLog && r.pushLog('error', 'video player: ' + m.m);
   }, [r]);
-  const [boxDim, setBoxDim] = useState({ w: 0, h: 0 });   // layout size as STATE so rotating the iPad redraws the Turbo canvas
+  const [boxDim, setBoxDim] = useState({ w: 0, h: 0 });
 
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [kbOpen, setKbOpen] = useState(false);
+  useEffect(() => { AsyncStorage.getItem(LAST_MODE_KEY).then((v) => { if (v && PC_MODES.some(([m]) => m === v)) setMode((cur) => (cur === 'web' ? cur : v)); }).catch(() => {}); }, []);
+  const choosePcMode = useCallback((m) => { setMode(m); AsyncStorage.setItem(LAST_MODE_KEY, m).catch(() => {}); }, []);
+
+  // ---------- full screen while in a session: no tab bar, no status bar ----------
+  useEffect(() => {
+    navigation.setOptions({ tabBarStyle: inSession ? { display: 'none' } : tabBarBase(dark) });
+  }, [navigation, inSession, dark]);
+  useFocusEffect(useCallback(() => () => { navigation.setOptions({ tabBarStyle: tabBarBase(dark) }); }, [navigation, dark]));
+
+  // ---------- device list: who is online (the bridge's heartbeat record) ----------
+  const [hosts, setHosts] = useState({});
+  const [hostsAt, setHostsAt] = useState(0);
+  const [hostsErr, setHostsErr] = useState('');
+  const [listBusy, setListBusy] = useState(false);
+  const refreshHosts = useCallback(async () => {
+    if (!r.cfg.container || !r.cfg.room) return;
+    setListBusy(true);
+    try { const h = await lookupHosts(r.cfg, [r.cfg.room]); setHosts(h); setHostsErr(''); setHostsAt(Date.now()); }
+    catch (e) { setHostsErr(shortErr(e && e.message ? e.message : e)); }
+    finally { setListBusy(false); }
+  }, [r.cfg]);
+  useEffect(() => {
+    if (inSession) return undefined;
+    refreshHosts();
+    const id = setInterval(refreshHosts, 12000);
+    return () => clearInterval(id);
+  }, [inSession, refreshHosts]);
+  const pcHb = hosts[r.cfg.room];
+  const pcOnline = !!pcHb && Date.now() - pcHb.at < ONLINE_MS;
+  const pcName = (pcHb && pcHb.host) || 'My PC';
+
+  // ---------- PIN ----------
+  const [pinHash, setPinHash] = useState(BUILT_PIN_HASH);
+  const [remembered, setRemembered] = useState(false);
+  const [pinFor, setPinFor] = useState(null);        // the device id the PIN dialog is open for
+  const [pin, setPin] = useState('');
+  const [pin2, setPin2] = useState('');
+  const [pinErr, setPinErr] = useState('');
+  const [rememberPin, setRememberPin] = useState(true);
+  const pinFails = useRef({ n: 0, until: 0 });
+  useEffect(() => {
+    (async () => {
+      let h = BUILT_PIN_HASH;
+      if (!h) { try { h = (await AsyncStorage.getItem(LOCAL_PIN_KEY)) || ''; } catch (e) { h = ''; } setPinHash(h); }
+      try { const ok = await AsyncStorage.getItem(PIN_OK_KEY); setRemembered(!!h && ok === h); } catch (e) {}
+    })();
+  }, []);
+  const startSession = useCallback((dev) => {
+    setDevice(dev);
+    if (dev === 'web') setMode('web');
+    else setMode((cur) => (cur === 'web' ? 'turbo' : cur));
+    setPhase('session');
+  }, []);
+  const openDevice = useCallback((dev) => {
+    tap();
+    if (pinHash && remembered) { startSession(dev); return; }
+    setPin(''); setPin2(''); setPinErr(''); setPinFor(dev);
+  }, [pinHash, remembered, startSession]);
+  const submitPin = useCallback(async () => {
+    const now = Date.now();
+    if (now < pinFails.current.until) { setPinErr(`Too many tries. Wait ${Math.ceil((pinFails.current.until - now) / 1000)}s.`); return; }
+    const p = pin.trim();
+    if (!pinHash) {                                   // this build has no PIN: set one for this device
+      if (!/^\d{4,12}$/.test(p)) { setPinErr('Use 4 to 12 digits.'); return; }
+      if (p !== pin2.trim()) { setPinErr('The two PINs don’t match.'); return; }
+      const h = sha256Hex(PIN_SALT + p);
+      await AsyncStorage.setItem(LOCAL_PIN_KEY, h).catch(() => {});
+      setPinHash(h);
+      if (rememberPin) { await AsyncStorage.setItem(PIN_OK_KEY, h).catch(() => {}); setRemembered(true); }
+      const dev = pinFor; setPinFor(null); startSession(dev); return;
+    }
+    if (sha256Hex(PIN_SALT + p) !== pinHash) {
+      pinFails.current.n++;
+      if (pinFails.current.n >= 5) { pinFails.current = { n: 0, until: now + 30000 }; setPinErr('Incorrect PIN. Locked for 30 seconds.'); }
+      else setPinErr('Incorrect PIN. Try again.');
+      setPin('');
+      if (Platform.OS !== 'web') Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
+      return;
+    }
+    pinFails.current = { n: 0, until: 0 };
+    if (rememberPin) { await AsyncStorage.setItem(PIN_OK_KEY, pinHash).catch(() => {}); setRemembered(true); }
+    const dev = pinFor; setPinFor(null); startSession(dev);
+  }, [pin, pin2, pinHash, rememberPin, pinFor, startSession]);
+  const forgetPin = useCallback(async () => {
+    await AsyncStorage.removeItem(PIN_OK_KEY).catch(() => {});
+    setRemembered(false);
+  }, []);
+
+  // ---------- session chrome: options drawer, floating action button, sheets ----------
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const drawerAnim = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.timing(drawerAnim, { toValue: drawerOpen ? 1 : 0, duration: drawerOpen ? 240 : 190, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
+  }, [drawerOpen, drawerAnim]);
+  const [fabOpen, setFabOpen] = useState(false);
+  const [fabShown, setFabShown] = useState(true);
+  const [secOpen, setSecOpen] = useState({ display: true, input: true, keys: false, web: true, more: false });
+  const toggleSec = (k) => setSecOpen((o) => ({ ...o, [k]: !o[k] }));
+  const [kbOpen, setKbOpen] = useState(false);       // "Type text" sheet
   const [keysOpen, setKeysOpen] = useState(false);
   const [setupOpen, setSetupOpen] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
-  const [screenPickOpen, setScreenPickOpen] = useState(false);
-  const [barText, setBarText] = useState('');
   const [typed, setTyped] = useState('');
   const [dragMode, setDragMode] = useState(false);
-  const [picMode, setPicMode] = useState('fast');   // fast | clear | text (PC picture quality)
-  const [precision, setPrecision] = useState(false);   // trackpad-style fine movement (opt-in)
+  const [picMode, setPicMode] = useState('fast');
+  const [precision, setPrecision] = useState(false); // trackpad mode (relative, fine) vs touch mode (tap where you touch)
   const precisionRef = useRef(false);
   useEffect(() => { precisionRef.current = precision; }, [precision]);
-  const [modePickOpen, setModePickOpen] = useState(false);
   const [webUrl, setWebUrl] = useState('');
-  const [topOpen, setTopOpen] = useState(false);   // top bar collapses to a dot; tap to expand
 
-  // ---------- Chrome Remote Desktop-style immersive canvas ----------
-  // The picture fills the whole screen; a top status pill and a bottom control pill float over it and
-  // fade to a translucent ghost after a few seconds idle (never fully gone, so they're always findable),
-  // coming back to full opacity the instant you touch the screen or press anything in them.
+  // the floating button fades back when you haven't touched anything for a few seconds
   const chromeOpacity = useRef(new Animated.Value(1)).current;
   const hideTimerRef = useRef(null);
   const showChrome = useCallback(() => {
     clearTimeout(hideTimerRef.current);
     Animated.timing(chromeOpacity, { toValue: 1, duration: 140, useNativeDriver: true }).start();
     hideTimerRef.current = setTimeout(() => {
-      Animated.timing(chromeOpacity, { toValue: 0.34, duration: 450, useNativeDriver: true }).start();   // stays clearly findable when idle
-    }, 3600);
+      Animated.timing(chromeOpacity, { toValue: 0.4, duration: 450, useNativeDriver: true }).start();
+    }, 3200);
   }, [chromeOpacity]);
   useEffect(() => { showChrome(); return () => clearTimeout(hideTimerRef.current); }, [showChrome]);
 
@@ -138,7 +282,7 @@ export default function ICloudRemoteScreen() {
   const applyZP = useCallback((z, x, y) => {
     const bw = box.current.w, bh = box.current.h;
     const zz = Math.max(1, Math.min(MAX_ZOOM, z));
-    const mx = ((zz - 1) * bw) / 2, my = ((zz - 1) * bh) / 2;   // keep the picture from leaving the view
+    const mx = ((zz - 1) * bw) / 2, my = ((zz - 1) * bh) / 2;
     const cx = Math.max(-mx, Math.min(mx, x)), cy = Math.max(-my, Math.min(my, y));
     zoomRef.current = zz; offRef.current = { x: cx, y: cy };
     setZoom(zz); setOff({ x: cx, y: cy });
@@ -146,7 +290,7 @@ export default function ICloudRemoteScreen() {
   const zoomBy = useCallback((k) => {
     const z0 = zoomRef.current, z1 = Math.max(1, Math.min(MAX_ZOOM, z0 * k));
     const f = z1 / z0;
-    applyZP(z1, offRef.current.x * f, offRef.current.y * f);   // zoom about the centre
+    applyZP(z1, offRef.current.x * f, offRef.current.y * f);
   }, [applyZP]);
 
   // ---------- live refs for the (once-created) PanResponder ----------
@@ -157,10 +301,10 @@ export default function ICloudRemoteScreen() {
   useEffect(() => { sendRef.current = r.sendCmd; }, [r.sendCmd]);
   useEffect(() => { dragModeRef.current = dragMode; }, [dragMode]);
   const webRef = useRef(false);
-  useEffect(() => { webRef.current = mode === 'web'; }, [mode]);   // web mode = touch-browser gestures
-  // (auto-connect on open is handled inside the useICloudRemote hook)
+  useEffect(() => { webRef.current = mode === 'web'; }, [mode]);
+  const closeFabRef = useRef(() => {});
+  closeFabRef.current = () => { if (fabOpen) setFabOpen(false); };
 
-  // box point → PC pixel, undoing zoom/pan then the letterbox
   const mapPt = useCallback((lx, ly) => {
     const f = frameRef.current;
     if (!f || !f.w || !f.h) return null;
@@ -176,16 +320,12 @@ export default function ICloudRemoteScreen() {
   }, []);
 
   // ---------- "did it go through?" feedback ----------
-  // Each action becomes a ticket: sending (writing to iCloud) → sent (in iCloud, PC hasn't run it)
-  // → done (the PC's receipt says it ran it) | failed | timeout | unconfirmed (old bridge).
   const [marks, setMarks] = useState([]);
   const marksRef = useRef([]);
   const markId = useRef(0);
   const inflight = useRef(0);
   const [toast, setToast] = useState(null);
   const toastTimer = useRef(null);
-  // where the PC's mouse is headed, in PC pixels. It follows the finger INSTANTLY (no iCloud delay),
-  // so you always see where the mouse will go; the real one catches up about a second later.
   const [cursor, setCursor] = useState(null);
   const cursorRef = useRef(null);
   useEffect(() => { cursorRef.current = cursor; }, [cursor]);
@@ -194,61 +334,53 @@ export default function ICloudRemoteScreen() {
   const showToast = useCallback((text, tone) => {
     setToast({ text, tone });
     clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(null), 3600);
+    toastTimer.current = setTimeout(() => setToast(null), tone === 'bad' ? 4200 : 2600);
   }, []);
   const patchMark = useCallback((id, patch) => {
     marksRef.current = marksRef.current.map((m) => (m.id === id ? { ...m, ...patch } : m));
     commit();
   }, [commit]);
 
-  // fire(kind, extra, at, opts): send a command with feedback. `at` = {x,y} in box coords for the ring.
+  // fire(kind, extra, at, opts): send a command with feedback. Successes stay quiet (a green ring / nothing);
+  // only failures pop a message, so the full-screen picture stays clean.
   const fire = useCallback((kind, extra, at, opts = {}) => {
     const id = ++markId.current;
     const name = opts.label || NAMES[kind] || kind;
     marksRef.current = [...marksRef.current.slice(-9), {
       id, kind, name, x: at ? at.x : null, y: at ? at.y : null,
-      state: 'sending', t0: Date.now(), seq: 0, quiet: !!opts.quiet,
+      state: 'sending', t0: Date.now(), seq: 0, quiet: opts.quiet !== false,
     }];
     commit();
     inflight.current++;
     Promise.resolve(sendRef.current(kind, extra)).then((res) => {
       inflight.current = Math.max(0, inflight.current - 1);
-      if (res && res.ok) {
-        patchMark(id, { state: 'sent', seq: res.seq, tSent: Date.now() });
-        if (!opts.quiet) showToast(`${name} sent — waiting for the PC…`, 'wait');
-      } else {
+      if (res && res.ok) patchMark(id, { state: 'sent', seq: res.seq, tSent: Date.now() });
+      else {
         patchMark(id, { state: 'failed', tDone: Date.now() });
-        showToast(`✗ ${name} NOT sent${res && res.error ? ': ' + shortErr(res.error) : ''}`, 'bad');
+        showToast(`${name} not sent${res && res.error ? ': ' + shortErr(res.error) : ''}`, 'bad');
       }
     }).catch(() => { inflight.current = Math.max(0, inflight.current - 1); });
   }, [commit, patchMark, showToast]);
+  const announce = useCallback((kind, extra, label) => { fire(kind, extra, null, { label, quiet: false }); showToast(label, 'wait'); }, [fire, showToast]);
 
-  // fire-and-forget send with no ticket (cursor streaming); still counted for back-pressure
   const rawSend = useCallback((kind, extra) => {
     inflight.current++;
     Promise.resolve(sendRef.current(kind, extra)).finally(() => { inflight.current = Math.max(0, inflight.current - 1); });
   }, []);
 
-  // Network diagnostic (2026-11-28 relay-quality brief, Goal 2): run THIS from the restricted
-  // Wi-Fi. It times a CKAsset write against a plain-string-field write of the identical ~2MB
-  // payload — CloudKit's own transport, nothing added — so you can tell whether the current
-  // ~100-220KB/s ceiling is base64-field overhead (CKAsset noticeably faster → worth migrating
-  // frames/video to it) or the network throttling ALL Apple traffic regardless (CKAsset about the
-  // same → the ceiling is real and not beatable). Needs a build with the native test functions.
+  // Network diagnostic: CKAsset write vs a plain string field of the same ~2MB, from whatever Wi-Fi you're on.
   const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   const runNetworkTest = useCallback(async () => {
     if (!hasAssetTest) { showToast('This build is missing the network-test code — rebuild first', 'bad'); return; }
     const BYTES = 2 * 1024 * 1024;
-    const chars = Math.ceil(BYTES / 3) * 4;   // base64: 4 chars encode 3 bytes
-    let s = '';
-    for (let i = 0; i < chars; i++) s += BASE64_CHARS[(Math.random() * 64) | 0];
-    while (s.length % 4) s += '=';
+    const chars = Math.ceil(BYTES / 3) * 4;
+    let str = '';
+    for (let i = 0; i < chars; i++) str += BASE64_CHARS[(Math.random() * 64) | 0];
+    while (str.length % 4) str += '=';
     showToast('Running network test (~2MB each way)…', 'wait');
-    // fixed names, overwritten every run (same forceReplace-by-name design as everything else here) —
-    // this never grows CloudKit storage no matter how many times you run it
     try {
-      const assetMs = await nativeAssetWriteTest('nettest-asset', s);
-      const strMs = await nativeStringWriteTest('nettest-string', s);
+      const assetMs = await nativeAssetWriteTest('nettest-asset', str);
+      const strMs = await nativeStringWriteTest('nettest-string', str);
       const kbs = (ms) => Math.round((BYTES / 1024) / (ms / 1000));
       const msg = `CKAsset: ${Math.round(assetMs)}ms (${kbs(assetMs)} KB/s) · String field: ${Math.round(strMs)}ms (${kbs(strMs)} KB/s)`;
       showToast(msg, 'ok');
@@ -267,33 +399,25 @@ export default function ICloudRemoteScreen() {
     let changed = false;
     const next = marksRef.current.map((m) => {
       if (m.state === 'sending' && now - m.t0 > 20000) {
-        changed = true; showToast(`✗ ${m.name} timed out before reaching iCloud`, 'bad');
+        changed = true; showToast(`${m.name} timed out before reaching iCloud`, 'bad');
         return { ...m, state: 'failed', tDone: now };
       }
       if (m.state === 'sent') {
-        if (ack && m.seq && ack >= m.seq) {
-          changed = true;
-          if (!m.quiet) showToast(`✓ ${m.name} done on the PC · ${((now - m.t0) / 1000).toFixed(1)}s`, 'ok');
-          return { ...m, state: 'done', tDone: now };
-        }
+        if (ack && m.seq && ack >= m.seq) { changed = true; return { ...m, state: 'done', tDone: now }; }
         const age = now - (m.tSent || m.t0);
         if (ack && age > 15000) {
-          changed = true; showToast(`✗ ${m.name}: no reply from the PC — is the bridge running?`, 'bad');
+          changed = true; showToast(`${m.name}: no reply from the PC — is the bridge running?`, 'bad');
           return { ...m, state: 'timeout', tDone: now };
         }
-        if (!ack && age > 3500) {
-          changed = true; if (!m.quiet) showToast(`${m.name} sent — this bridge can’t confirm (update it)`, 'wait');
-          return { ...m, state: 'unconfirmed', tDone: now };
-        }
+        if (!ack && age > 3500) { changed = true; return { ...m, state: 'unconfirmed', tDone: now }; }
       }
       return m;
-    }).filter((m) => !m.tDone || now - m.tDone < (m.state === 'done' ? 1300 : 2600));
+    }).filter((m) => !m.tDone || now - m.tDone < (m.state === 'done' ? 700 : 2400));
     if (changed || next.length !== marksRef.current.length) { marksRef.current = next; commit(); }
     else marksRef.current = next;
   }, [commit, showToast]);
 
-  useEffect(() => { settle(); }, [r.frame, settle]);          // a new frame may carry a receipt
-  // live fps estimate from frame arrivals over the last ~2s (shown in the status line)
+  useEffect(() => { settle(); }, [r.frame, settle]);
   const fpsRef = useRef([]);
   useEffect(() => {
     if (!r.frame || r.frame.cached) return;
@@ -308,12 +432,12 @@ export default function ICloudRemoteScreen() {
     return () => clearInterval(id);
   }, [r.connected, settle]);
 
-  // ---------- touch: finger follows mouse · tap clicks · hold right-clicks · pinch zooms ----------
+  // ---------- touch: tap clicks · hold right-clicks · drag moves (or scrolls on Web) · pinch zooms ----------
   const g = useRef({}).current;
   const dist = (a, b) => Math.hypot(a.locationX - b.locationX, a.locationY - b.locationY) || 1;
   const startPinch = (ts) => {
     clearTimeout(g.longTimer);
-    if (g.tracking && dragModeRef.current) rawSend('up', {});   // never leave the button held
+    if (g.tracking && dragModeRef.current) rawSend('up', {});
     g.tracking = false; g.multi = true;
     const a = ts[0], b = ts[1];
     const mx = (a.locationX + b.locationX) / 2, my = (a.locationY + b.locationY) / 2;
@@ -326,8 +450,19 @@ export default function ICloudRemoteScreen() {
     const mx = (a.locationX + b.locationX) / 2, my = (a.locationY + b.locationY) / 2;
     const cx = box.current.w / 2, cy = box.current.h / 2;
     const z = Math.max(1, Math.min(MAX_ZOOM, (p.z0 * dist(a, b)) / p.d0));
-    // keep the picture point under the fingers' midpoint fixed while zooming/panning
     applyZP(z, mx - cx - z * (p.ax - cx), my - cy - z * (p.ay - cy));
+  };
+  // A click is sent the moment the finger lifts (no waiting to see if a second tap follows); a quick second tap in
+  // the same spot becomes ONE double-click command on the PC.
+  const clickAt = (p, at) => {
+    setCursor(p);
+    tap();
+    const now = Date.now(), lt = g.lastTap;
+    if (lt && now - lt.t < 320 && Math.hypot(at.x - lt.lx, at.y - lt.ly) < 30) {
+      g.lastTap = null; fire('dblclick', p, at, { label: 'Double-click' });
+    } else {
+      g.lastTap = { t: now, lx: at.x, ly: at.y }; fire('click', p, at);
+    }
   };
 
   const pan = useRef(
@@ -336,7 +471,7 @@ export default function ICloudRemoteScreen() {
       onMoveShouldSetPanResponder: () => true,
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: (e) => {
-        showChrome();
+        showChrome(); closeFabRef.current();
         const ts = e.nativeEvent.touches;
         g.moved = false; g.tracking = false; g.longFired = false; g.pinch = null; g.multi = false; g.last = null; g.webDragged = false;
         if (ts && ts.length >= 2) { startPinch(ts); return; }
@@ -344,18 +479,22 @@ export default function ICloudRemoteScreen() {
         g.start = { lx, ly };
         g.longTimer = setTimeout(() => {
           if (g.moved || g.multi) return;
-          const p = mapPt(lx, ly);
-          if (p) { g.longFired = true; setCursor(p); fire('rightclick', p, { x: lx, y: ly }); }
+          const p = (precisionRef.current && cursorRef.current) ? cursorRef.current : mapPt(lx, ly);
+          if (p) {
+            g.longFired = true; setCursor(p);
+            if (Platform.OS !== 'web') Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+            fire('rightclick', p, { x: lx, y: ly });
+          }
         }, 450);
       },
       onPanResponderMove: (e, gs) => {
         const ts = e.nativeEvent.touches;
         if (ts && ts.length >= 2) { if (!g.pinch) startPinch(ts); else updatePinch(ts); return; }
-        if (g.multi) return;                       // a pinch just ended — wait for a fresh touch
-        if (webRef.current) {                       // WEB: a drag scrolls the page; a tap (on release) clicks
+        if (g.multi) return;
+        if (webRef.current) {
           const { locationX: wx, locationY: wy } = e.nativeEvent;
           if (!g.tracking) {
-            if (Math.abs(gs.dx) < 12 && Math.abs(gs.dy) < 12) return;   // small jitter stays a tap
+            if (Math.abs(gs.dx) < 12 && Math.abs(gs.dy) < 12) return;
             g.tracking = true; g.webDragged = true; clearTimeout(g.longTimer);
             g.lastDragX = g.start.lx; g.lastDragY = g.start.ly;
           }
@@ -364,7 +503,7 @@ export default function ICloudRemoteScreen() {
           const dY = wy - g.lastDragY, dX = wx - g.lastDragX;
           if ((Math.abs(dY) >= 6 || Math.abs(dX) >= 6) && inflight.current <= 3) {
             g.lastDragX = wx; g.lastDragY = wy;
-            rawSend('wheel', { dy: Math.round(-(dY / scale)), dx: Math.round(-(dX / scale)) });   // natural scroll
+            rawSend('wheel', { dy: Math.round(-(dY / scale)), dx: Math.round(-(dX / scale)) });
           }
           return;
         }
@@ -372,11 +511,11 @@ export default function ICloudRemoteScreen() {
         if (!g.tracking) {
           if (Math.abs(gs.dx) < 8 && Math.abs(gs.dy) < 8) return;
           g.moved = true; g.tracking = true; clearTimeout(g.longTimer);
-          if (precisionRef.current) {              // trackpad mode: carry the cursor from where it is
+          if (precisionRef.current) {
             g.precPos = cursorRef.current || mapPt(g.start.lx, g.start.ly);
             g.precPrev = { lx, ly };
           }
-          if (dragModeRef.current) {               // drag mode: grab at the start point, then carry it
+          if (dragModeRef.current) {
             const p0 = precisionRef.current ? g.precPos : mapPt(g.start.lx, g.start.ly);
             if (p0) { rawSend('move', p0); rawSend('down', {}); }
           }
@@ -388,18 +527,17 @@ export default function ICloudRemoteScreen() {
           const pPrev = mapPt(g.precPrev.lx, g.precPrev.ly);
           const f = frameRef.current;
           if (pPrev && f) {
-            const GAIN = 2.6;                        // finger travels 2.6× the mouse → fine, steady control
+            const GAIN = 2.6;
             const nx = Math.max(0, Math.min(f.w, g.precPos.x + (p.x - pPrev.x) / GAIN));
             const ny = Math.max(0, Math.min(f.h, g.precPos.y + (p.y - pPrev.y) / GAIN));
             target = { x: Math.round(nx), y: Math.round(ny) };
             g.precPos = target; g.precPrev = { lx, ly };
           }
         }
-        setCursor(target);                           // the on-screen pointer follows with zero lag
-        // the real mouse follows too — throttled, because every move is an iCloud write
+        setCursor(target);
         const now = Date.now(), L = g.last;
-        if (L && (now - L.t < 300 || Math.hypot(lx - L.lx, ly - L.ly) < 4)) return;
-        if (inflight.current > 4) return;          // back-pressure: don't pile up behind a slow link
+        if (L && (now - L.t < 250 || Math.hypot(lx - L.lx, ly - L.ly) < 4)) return;
+        if (inflight.current > 4) return;
         g.last = { t: now, lx, ly };
         rawSend('move', target);
       },
@@ -407,18 +545,11 @@ export default function ICloudRemoteScreen() {
         clearTimeout(g.longTimer);
         const { locationX: lx, locationY: ly } = e.nativeEvent;
         if (g.multi) { g.pinch = null; g.multi = false; return; }
-        if (webRef.current) {                       // WEB: a drag was a scroll; anything else is a click
+        if (webRef.current) {
           if (g.longFired) { g.tracking = false; g.webDragged = false; return; }
           if (g.webDragged || g.tracking) { g.tracking = false; g.webDragged = false; return; }
           const p = mapPt(g.start.lx, g.start.ly);
-          if (!p) return;
-          setCursor(p);
-          const now = Date.now(), lt = g.lastTap, at = { x: g.start.lx, y: g.start.ly };
-          if (lt && now - lt.t < 320 && Math.hypot(g.start.lx - lt.lx, g.start.ly - lt.ly) < 30) {
-            g.lastTap = null; fire('dblclick', p, at, { label: 'Double-click' });
-          } else {
-            g.lastTap = { t: now, lx: g.start.lx, ly: g.start.ly }; fire('click', p, at);
-          }
+          if (p) clickAt(p, { x: g.start.lx, y: g.start.ly });
           return;
         }
         if (g.tracking) {
@@ -427,26 +558,15 @@ export default function ICloudRemoteScreen() {
             if (p) rawSend('move', { ...p });
             fire('up', {}, { x: lx, y: ly }, { label: 'Drag' });
           } else if (p) {
-            fire('move', { ...p, final: true }, { x: lx, y: ly }, { label: 'Move', quiet: true });
+            fire('move', { ...p, final: true }, { x: lx, y: ly }, { label: 'Move' });
           }
           if (p) setCursor(p);
           g.tracking = false; g.precPos = null; g.precPrev = null;
           return;
         }
-        if (g.longFired) return;                   // right-click already sent
-        // a tap: in precision mode it clicks where the cursor already sits (trackpad-style); otherwise
-        // where you tapped. Two quick taps in the same place = a real double-click (one PC command).
+        if (g.longFired) return;
         const p = (precisionRef.current && cursorRef.current) ? cursorRef.current : mapPt(g.start.lx, g.start.ly);
-        if (!p) return;
-        setCursor(p);
-        const now = Date.now(), lt = g.lastTap, at = { x: g.start.lx, y: g.start.ly };
-        if (lt && now - lt.t < 320 && Math.hypot(g.start.lx - lt.lx, g.start.ly - lt.ly) < 30) {
-          g.lastTap = null;
-          fire('dblclick', p, at, { label: 'Double-click' });
-        } else {
-          g.lastTap = { t: now, lx: g.start.lx, ly: g.start.ly };
-          fire('click', p, at);
-        }
+        if (p) clickAt(p, { x: g.start.lx, y: g.start.ly });
       },
       onPanResponderTerminate: () => {
         clearTimeout(g.longTimer);
@@ -456,7 +576,6 @@ export default function ICloudRemoteScreen() {
     })
   ).current;
 
-  // PC pixel → position on screen (through the letterbox, then the current zoom/pan)
   const curScreen = (() => {
     const f = r.frame;
     if (!cursor || !f || !f.w || !f.h) return null;
@@ -468,28 +587,80 @@ export default function ICloudRemoteScreen() {
     return { x: cx + off.x + zoom * (ix - cx), y: cy + off.y + zoom * (iy - cy) };
   })();
 
+  // ---------- on-screen keyboard: type straight into the PC, key by key ----------
+  const kbRef = useRef(null);
+  const [kbActive, setKbActive] = useState(false);
+  const [kbHeight, setKbHeight] = useState(0);
+  const [kbVal, setKbVal] = useState(SENT_A);
+  const sentRef = useRef(SENT_A);
+  const typeBuf = useRef('');
+  const typeTimer = useRef(null);
+  const [mods, setMods] = useState({ ctrl: false, alt: false, shift: false, win: false });
+  const modsRef = useRef(mods);
+  useEffect(() => { modsRef.current = mods; }, [mods]);
+  useEffect(() => {
+    const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEv = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const a = Keyboard.addListener(showEv, (e) => setKbHeight(e.endCoordinates ? e.endCoordinates.height : 0));
+    const b = Keyboard.addListener(hideEv, () => { setKbHeight(0); setKbActive(false); });
+    return () => { a.remove(); b.remove(); };
+  }, []);
+  const resetKb = () => { const n = sentRef.current === SENT_A ? SENT_B : SENT_A; sentRef.current = n; setKbVal(n); };
+  const flushTyping = useCallback(() => {
+    clearTimeout(typeTimer.current);
+    const txt = typeBuf.current; typeBuf.current = '';
+    if (txt) fire('type', { text: txt }, null, { label: 'Typing' });
+  }, [fire]);
+  const comboName = (m, key) => [m.ctrl && 'CTRL', m.alt && 'ALT', m.shift && 'SHIFT', m.win && 'WIN', key].filter(Boolean).join('+');
+  const sendKeyNow = useCallback((name, label) => {
+    flushTyping();
+    const m = modsRef.current;
+    const anyMod = m.ctrl || m.alt || m.shift || m.win;
+    fire('key', { text: anyMod ? comboName(m, name) : name }, null, { label: label || name });
+    if (anyMod) setMods({ ctrl: false, alt: false, shift: false, win: false });
+  }, [flushTyping, fire]);
+  const onKbText = (v) => {
+    const sent = sentRef.current;
+    if (v === sent) return;
+    showChrome();
+    let added = '', removed = 0;
+    if (v.startsWith(sent)) added = v.slice(sent.length);
+    else if (sent.startsWith(v)) removed = sent.length - v.length;
+    else if (v.length >= sent.length) added = v.slice(sent.length);
+    else removed = sent.length - v.length;
+    resetKb();
+    if (removed) { for (let i = 0; i < removed; i++) sendKeyNow('BACKSPACE', 'Backspace'); return; }
+    if (!added) return;
+    const m = modsRef.current;
+    if (m.ctrl || m.alt || m.win) {                        // Ctrl/Alt/Win held from the key row → one shortcut
+      const ch = added[0].toUpperCase();
+      if (/^[A-Z0-9]$/.test(ch)) { sendKeyNow(ch, comboName(m, ch)); return; }
+    }
+    typeBuf.current += added;
+    clearTimeout(typeTimer.current);
+    typeTimer.current = setTimeout(flushTyping, 140);      // a quick burst of keys goes as one write
+  };
+  const openKeyboard = () => {
+    setFabOpen(false); setKbActive(true); resetKb();
+    setTimeout(() => kbRef.current && kbRef.current.focus(), 30);
+  };
+  const closeKeyboard = () => { flushTyping(); Keyboard.dismiss(); if (kbRef.current) kbRef.current.blur(); setKbActive(false); };
+
+  // ---------- status ----------
   const needsSetup = !r.cfg.container || !r.cfg.room || (!r.native && !r.cfg.token);
   const errish = /error|fail|401|403|AUTHENTICATION|unauthenticated|CloudKit \d/i.test(r.status || '');
-  // A cached frame (shown instantly on reopen, before the stream resumes) isn't "stale" — it's the
-  // last screen while we reconnect. Only live frames get an age / stale check.
   const turboLive = isTurbo && !!(r.turboView && r.turboView.base);
   const cachedOnly = !!(r.frame && r.frame.cached) && !turboLive && !usingVideo;
-  // isSuper reads a fully separate container/channel, so it gets its own sink + info, never the main video's.
   const activeVideoInfo = isSuper ? r.superInfo : r.videoInfo;
   const activeVideoSinkRef = isSuper ? r.superSinkRef : r.videoSinkRef;
-  // Turbo/Video are index-driven, so "age" there = how long since the PC's index last answered.
   const frameAgeS = usingVideo
     ? (activeVideoInfo && activeVideoInfo.aliveAt ? Math.max(0, Math.round((Date.now() - activeVideoInfo.aliveAt) / 1000)) : null)
     : isTurbo
     ? (turboLive && r.turboInfo.aliveAt ? Math.max(0, Math.round((Date.now() - r.turboInfo.aliveAt) / 1000)) : null)
     : (r.frame && !cachedOnly ? Math.max(0, Math.round((Date.now() - (r.frame.rxAt || r.frame.ts)) / 1000)) : null);
   const stale = frameAgeS != null && frameAgeS > 40;
-  const live = r.connected && !!r.frame && !errish && !stale;
-  const dotColor = errish ? t.red : live ? t.green : r.connected ? '#FF9F0A' : t.label3;
-
-  const doMenu = (fn) => () => { setMenuOpen(false); setTimeout(fn, 60); };
-  // Super has no 'vr' command (no RCCmd ring on its container at all) — the flag's `restart` counter
-  // carries the same meaning: any new number tells the PC agent to force a fresh keyframe + re-sent init.
+  const videoLive = usingVideo && r.connected && vidPlaying;
+  useEffect(() => { if (!usingVideo) setVidPlaying(false); }, [usingVideo]);
   const restartSuper = useCallback(() => {
     if (!r.sendSuperFlag) return;
     r.sendSuperFlag(true, r.cfg.superQ || 0, 'full', true);
@@ -500,43 +671,150 @@ export default function ICloudRemoteScreen() {
     if (enter) fire('key', { text: 'ENTER' }, null, { label: 'Enter' });
     setTyped('');
   };
-
-  const videoLive = usingVideo && r.connected && vidPlaying;
-  useEffect(() => { if (!usingVideo) setVidPlaying(false); }, [usingVideo]);
-  const title = mode === 'web' ? 'Web browser' : isSuper ? 'Super' : isHybrid ? 'Hybrid β' : isVideo ? 'Video β' : isTurbo ? 'Turbo β' : (r.native ? 'iCloud Remote' : 'iCloud Remote · web');
   const sub = usingVideo
-    ? (!r.connected ? 'not connected' : videoLive ? (stale ? `no link for ${frameAgeS}s — check the PC bridge` : `Live · video · ${activeVideoInfo.kbs} KB/s`) : (errish ? 'can’t reach CloudKit' : 'starting video…'))
-    : cachedOnly
-    ? (r.connected ? 'reconnecting…' : 'tap to resume')
-    : (isTurbo && turboLive)
-    ? (stale ? `no link for ${frameAgeS}s — check the PC bridge` : `Live · ${r.turboInfo.fps} fps · ${r.turboInfo.kbs} KB/s`)
-    : r.frame
-    ? (stale ? `frozen ${frameAgeS}s — check the PC bridge` : (frameAgeS <= 2 ? (fps >= 2 ? `Live · ${fps} fps` : 'Live') : `Live · ${frameAgeS}s`))
-    : r.connected ? (errish ? 'can’t reach CloudKit' : 'waiting for your PC…') : 'not connected';
+    ? (!r.connected ? 'Not connected' : videoLive ? (stale ? `No picture for ${frameAgeS}s` : `Live · video · ${activeVideoInfo.kbs} KB/s`) : (errish ? 'Can’t reach iCloud' : 'Starting video…'))
+    : cachedOnly ? (r.connected ? 'Reconnecting…' : 'Paused')
+    : (isTurbo && turboLive) ? (stale ? `No picture for ${frameAgeS}s` : `Live · ${r.turboInfo.fps} fps · ${r.turboInfo.kbs} KB/s`)
+    : r.frame ? (stale ? `Frozen ${frameAgeS}s` : (frameAgeS <= 2 ? (fps >= 2 ? `Live · ${fps} fps` : 'Live') : `Live · ${frameAgeS}s`))
+    : r.connected ? (errish ? 'Can’t reach iCloud' : 'Waiting for the PC…') : 'Not connected';
+  const hasPicture = usingVideo ? videoLive : (turboLive || !!(r.frame && r.frame.jpeg));
+  const liveDot = errish ? t.red : (hasPicture && !stale) ? '#30D158' : r.connected ? '#FF9F0A' : '#8E8E93';
+  const deviceName = device === 'web' ? 'Web browser' : pcName;
 
-  const modeLabel = { computer: 'Computer', turbo: 'Turbo', video: 'Video', hybrid: 'Hybrid', super: 'Super', web: 'Web' }[mode];
+  const endSession = useCallback(() => {
+    closeKeyboard(); setDrawerOpen(false); setFabOpen(false); applyZP(1, 0, 0); setCursor(null);
+    setPhase('list');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [applyZP]);
+  const drawerDo = (fn) => () => { setDrawerOpen(false); setTimeout(fn, 200); };
+
+  const qualityRow = () => {
+    if (mode === 'web') return null;
+    if (mode === 'computer') {
+      return (
+        <>
+          <Seg s={s} label="Picture" opts={PIC_OPTS} value={picMode} onPick={(v) => { setPicMode(v); announce('quality', { text: v }, `Picture: ${v}`); }} />
+          <Row s={s} icon="film" label="Frame packing" hint="Several frames per write · smoother" right={<Switch value={!!r.cfg.packing} onValueChange={(on) => { r.setCfg({ packing: on }); fire('pack', { text: on ? 'on' : 'off' }, null, { label: on ? 'Frame packing on' : 'Frame packing off' }); }} />} />
+        </>
+      );
+    }
+    const key = isSuper ? 'superQ' : isVideo ? 'videoQ' : 'turboQ';
+    return (
+      <Seg s={s} label="Quality" opts={Q_OPTS} value={r.cfg[key] || 0} onPick={(n) => {
+        r.setCfg({ [key]: n });
+        if (isSuper) { r.sendSuperFlag(true, n, 'full'); showToast('Quality updated', 'wait'); }
+        else fire(isVideo ? 'vq' : 'tq', { text: String(n) }, null, { label: 'Quality' });
+      }} />
+    );
+  };
+
+  // =====================================================================================================
+  // DEVICE LIST
+  // =====================================================================================================
+  if (!inSession) {
+    const lastSeen = pcHb ? ago(Date.now() - pcHb.at) : null;
+    const statusTxt = pcOnline ? 'Online' : pcHb ? `Offline · last online ${lastSeen}` : (hostsErr ? 'Can’t check right now' : hostsAt ? 'Offline (or the bridge needs updating)' : 'Checking…');
+    const devices = [
+      { id: 'pc', name: pcName, icon: 'monitor', online: pcOnline, status: statusTxt },
+      { id: 'web', name: 'Web browser', icon: 'globe', online: pcOnline, status: pcOnline ? `Online · runs on ${pcName}` : 'Offline' },
+    ];
+    return (
+      <View style={[s.listRoot, { paddingTop: insets.top }]}>
+        <StatusBar style={dark ? 'light' : 'dark'} />
+        <View style={s.appBar}>
+          <Text style={s.appTitle}>Remote Access</Text>
+          <Pressable onPress={refreshHosts} hitSlop={10} style={s.appBarBtn}>{listBusy ? <ActivityIndicator size="small" color={t.label2} /> : <Ico name="refresh" size={21} color={t.label2} />}</Pressable>
+          <Pressable onPress={() => setSetupOpen(true)} hitSlop={10} style={s.appBarBtn}><Ico name="settings" size={21} color={t.label2} /></Pressable>
+        </View>
+        <ScrollView contentContainerStyle={s.listBody}>
+          <Text style={s.sectionHead}>Remote devices</Text>
+          <View style={s.cardGroup}>
+            {devices.map((d, i) => (
+              <Pressable key={d.id} onPress={() => openDevice(d.id)} disabled={needsSetup}
+                style={({ pressed }) => [s.devRow, i > 0 && s.devSep, pressed && { backgroundColor: t.fill }, !d.online && { opacity: 0.72 }]}>
+                <View style={[s.devIcon, { backgroundColor: d.online ? ACCENT : t.fill }]}><Ico name={d.icon} size={22} color={d.online ? '#fff' : t.label2} /></View>
+                <View style={s.flex}>
+                  <Text style={s.devName} numberOfLines={1}>{d.name}</Text>
+                  <View style={s.devStatusRow}>
+                    <View style={[s.devDot, { backgroundColor: d.online ? '#1E8E3E' : '#9AA0A6' }]} />
+                    <Text style={[s.devStatus, d.online && { color: '#1E8E3E' }]} numberOfLines={1}>{d.status}</Text>
+                  </View>
+                </View>
+                <Ico name="chevR" size={18} color={t.label3} />
+              </Pressable>
+            ))}
+          </View>
+          {needsSetup ? <Text style={s.listNote}>Finish setup first: tap the gear, then fill in the container and room.</Text> : null}
+          {!pcOnline && hostsAt ? (
+            <Text style={s.listNote}>You can still connect while it shows Offline — the status comes from the PC bridge’s heartbeat, which older bridges don’t send.</Text>
+          ) : null}
+          <View style={s.infoCard}>
+            <Ico name="lock" size={18} color={t.label2} />
+            <Text style={s.infoTxt}>
+              Connections go through iCloud, so they work on Wi-Fi that blocks other remote apps. A PIN protects each session{remembered ? ' (remembered on this device)' : ''}.
+            </Text>
+          </View>
+          {remembered ? (
+            <Pressable onPress={forgetPin} style={s.linkBtn}><Text style={s.linkTxt}>Forget my PIN on this device</Text></Pressable>
+          ) : null}
+          <Pressable onPress={() => setLogOpen(true)} style={s.linkBtn}><Text style={s.linkTxt}>Error log</Text></Pressable>
+          <Pressable onPress={() => router.push('/remote')} style={s.linkBtn}><Text style={s.linkTxt}>Live Remote (faster, normal Wi-Fi)</Text></Pressable>
+        </ScrollView>
+
+        {/* ---------- PIN dialog ---------- */}
+        <Modal visible={!!pinFor} transparent animationType="fade" onRequestClose={() => setPinFor(null)}>
+          <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={s.dlgBackdrop}>
+            <View style={s.dlg}>
+              <View style={s.dlgIcon}><Ico name="lock" size={22} color={ACCENT} /></View>
+              <Text style={s.dlgTitle}>{pinHash ? 'Enter PIN' : 'Create a PIN'}</Text>
+              <Text style={s.dlgSub}>{pinHash ? `to connect to ${pinFor === 'web' ? 'Web browser' : pcName}` : 'This app has no PIN yet. Pick one for this device.'}</Text>
+              <TextInput
+                style={[s.pinInput, !pin && s.pinEmpty]} value={pin} onChangeText={(v) => { setPin(v.replace(/\D/g, '')); setPinErr(''); }}
+                placeholder="PIN" placeholderTextColor={t.label3} keyboardType="number-pad" secureTextEntry autoFocus maxLength={12}
+                returnKeyType="go" onSubmitEditing={submitPin} textContentType="oneTimeCode"
+              />
+              {!pinHash ? (
+                <TextInput style={[s.pinInput, !pin2 && s.pinEmpty]} value={pin2} onChangeText={(v) => { setPin2(v.replace(/\D/g, '')); setPinErr(''); }}
+                  placeholder="Type it again" placeholderTextColor={t.label3} keyboardType="number-pad" secureTextEntry maxLength={12} />
+              ) : null}
+              {pinErr ? <Text style={s.pinErr}>{pinErr}</Text> : null}
+              <Pressable style={s.checkRow} onPress={() => setRememberPin((v) => !v)}>
+                <View style={[s.checkBox, rememberPin && { backgroundColor: ACCENT, borderColor: ACCENT }]}>{rememberPin ? <Ico name="check" size={14} color="#fff" sw={3} /> : null}</View>
+                <Text style={s.checkTxt}>Remember my PIN on this device</Text>
+              </Pressable>
+              <View style={s.dlgBtns}>
+                <Pressable onPress={() => setPinFor(null)} style={s.dlgBtnFlat}><Text style={s.dlgBtnFlatTxt}>Cancel</Text></Pressable>
+                <Pressable onPress={submitPin} style={[s.dlgBtn, !pin && { opacity: 0.5 }]} disabled={!pin}><Text style={s.dlgBtnTxt}>Connect</Text></Pressable>
+              </View>
+            </View>
+          </KeyboardAvoidingView>
+        </Modal>
+        {renderSettings()}
+        {renderLog()}
+      </View>
+    );
+  }
+
+  // =====================================================================================================
+  // SESSION (full screen)
+  // =====================================================================================================
+  const drawerW = Math.min(360, Math.round(winW * 0.86));
+  const drawerTx = drawerAnim.interpolate({ inputRange: [0, 1], outputRange: [drawerW + 20, 0] });
+  const showOverlay = !hasPicture;
 
   return (
-    <View style={s.safe}>
+    <View style={s.sessRoot}>
+      <StatusBar hidden />
       <View
         style={s.screenWrap}
         onLayout={(e) => { const w = e.nativeEvent.layout.width, h = e.nativeEvent.layout.height; box.current = { w, h }; setBoxDim({ w, h }); }}
         {...pan.panHandlers}
       >
         {usingVideo && r.connected ? (
-          <>
-            <View style={[StyleSheet.absoluteFill, { transform: [{ translateX: off.x }, { translateY: off.y }, { scale: zoom }] }]} pointerEvents="none">
-              <VideoCanvas sinkRef={activeVideoSinkRef} onStat={onVidStat} />
-              {isHybrid && videoLive && r.turboView && r.turboView.base ? <TurboCanvas view={r.turboView} boxW={boxDim.w} boxH={boxDim.h} /> : null}
-            </View>
-            {!videoLive ? (
-              <View style={s.center} pointerEvents="none">
-                <ActivityIndicator color="#8a8a8a" />
-                <Text style={s.emptyTitle}>Starting video…</Text>
-                <Text style={s.emptyHint}>{isSuper ? 'Trying for 1080p/15fps on its own dedicated channel. First picture takes a moment.' : webVid ? 'Encoding the page as H.264. First picture takes a moment.' : 'Decoding the H.264 stream from your PC. First picture takes a moment.'}</Text>
-              </View>
-            ) : null}
-          </>
+          <View style={[StyleSheet.absoluteFill, { transform: [{ translateX: off.x }, { translateY: off.y }, { scale: zoom }] }]} pointerEvents="none">
+            <VideoCanvas sinkRef={activeVideoSinkRef} onStat={onVidStat} />
+            {isHybrid && videoLive && r.turboView && r.turboView.base ? <TurboCanvas view={r.turboView} boxW={boxDim.w} boxH={boxDim.h} /> : null}
+          </View>
         ) : turboLive ? (
           <View style={[StyleSheet.absoluteFill, { transform: [{ translateX: off.x }, { translateY: off.y }, { scale: zoom }] }]} pointerEvents="none">
             <TurboCanvas view={r.turboView} boxW={boxDim.w} boxH={boxDim.h} />
@@ -549,245 +827,222 @@ export default function ICloudRemoteScreen() {
               resizeMode="contain" fadeDuration={0}
             />
           </View>
-        ) : !r.connected ? (
-          <View style={[s.center, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
-            <Text style={s.emptyTitle}>iCloud Remote</Text>
-            <Text style={s.emptyHint}>Control your PC over iCloud — works on locked-down Wi-Fi.</Text>
-            <Pressable style={[s.bigBtn, needsSetup && { opacity: 0.4 }]} disabled={needsSetup} onPress={r.connect}>
-              <Text style={s.bigBtnTxt}>Connect</Text>
-            </Pressable>
-            {needsSetup ? <Text style={s.emptyMeta}>Open ••• → Settings to finish setup</Text> : null}
-          </View>
-        ) : (
-          <View style={[s.center, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
-            {!errish && <ActivityIndicator color="#8a8a8a" />}
-            <Text style={s.emptyTitle}>{errish ? 'Can’t reach CloudKit' : 'Waiting for your PC…'}</Text>
-            {errish ? (
-              <Text style={s.emptyErr}>{r.status}</Text>
-            ) : (
-              <>
-                <Text style={s.emptyHint}>{mode === 'web' ? 'No page yet. On your PC, the web browser agent should be running:' : isTurbo ? 'Turbo is asking your PC for a fresh picture. If nothing appears in a few seconds, make sure the bridge is running (and up to date):' : 'No screenshot yet. On your PC, make sure the Remote agent is running, then run:'}</Text>
-                <Text style={s.emptyCode}>node {mode === 'web' ? 'browser-agent.js' : 'icloud-agent.js'}</Text>
-              </>
-            )}
-            <Text style={s.emptyMeta}>{`${r.native ? 'native' : 'web'} · env ${r.cfg.env} · room ${mode === 'web' ? 'WEB' : (r.cfg.room || '—')}`}</Text>
-            {!r.native ? (
-              <Text style={s.emptyWarn}>
-                This version signs in through Apple’s web login, whose token expires every few minutes, so it can’t be kept reliable.
-                Use the Remote tab (live, no sign-in) — or install the newest TestFlight build, which uses your iCloud account directly.
-              </Text>
-            ) : null}
-          </View>
-        )}
+        ) : null}
 
-        {/* rings where you touched: blue sending → amber waiting for the PC → green done / red failed */}
         {marks.filter((m) => m.x != null).map((m) => (
-          <View
-            key={m.id} pointerEvents="none"
-            style={[s.ring, m.kind === 'move' && s.ringSmall, { left: m.x - (m.kind === 'move' ? 11 : 20), top: m.y - (m.kind === 'move' ? 11 : 20), borderColor: MARK_COLOR[m.state] }]}
-          >
-            <Text style={[s.ringTxt, { color: MARK_COLOR[m.state] }]}>
-              {m.state === 'done' ? '✓' : (m.state === 'failed' || m.state === 'timeout') ? '✕' : ''}
-            </Text>
-          </View>
+          <View key={m.id} pointerEvents="none"
+            style={[s.ring, m.kind === 'move' && s.ringSmall, { left: m.x - (m.kind === 'move' ? 9 : 16), top: m.y - (m.kind === 'move' ? 9 : 16), borderColor: MARK_COLOR[m.state] }]} />
         ))}
         {curScreen ? (
           <View pointerEvents="none" style={{ position: 'absolute', left: curScreen.x, top: curScreen.y }}>
-            <Svg width={22} height={28} viewBox="0 0 22 28">
-              <Path d="M1.5 1.5 L1.5 21 L6.2 16.6 L9.6 24.6 L13 23.1 L9.6 15.2 L16.2 15.2 Z" fill="#ffffff" stroke="#0A84FF" strokeWidth={2} strokeLinejoin="round" />
+            <Svg width={20} height={26} viewBox="0 0 22 28">
+              <Path d="M1.5 1.5 L1.5 21 L6.2 16.6 L9.6 24.6 L13 23.1 L9.6 15.2 L16.2 15.2 Z" fill="#ffffff" stroke="#111" strokeWidth={1.6} strokeLinejoin="round" />
             </Svg>
           </View>
         ) : null}
-
-        {(dragMode || precision) ? (
-          <View style={s.modeBadge} pointerEvents="none">
-            <Text style={s.modeBadgeTxt}>{[dragMode && 'DRAG', precision && 'PRECISE'].filter(Boolean).join(' · ')}</Text>
-          </View>
-        ) : null}
-        {zoom > 1.01 ? (
-          <Pressable style={s.resetZoom} onPress={() => applyZP(1, 0, 0)}><Text style={s.resetZoomTxt}>{Math.round(zoom * 100)}%  ✕</Text></Pressable>
-        ) : null}
-        {/* ============ top bar — collapses to a single dot; tap to expand the status + controls ============ */}
-        <Animated.View pointerEvents="box-none" style={[s.floatTop, { top: insets.top + 8, opacity: chromeOpacity }]}>
-          {!topOpen ? (
-            <Pressable onPress={() => { showChrome(); setTopOpen(true); }} style={s.topDot} hitSlop={12}>
-              <View style={[s.dot, { backgroundColor: dotColor, width: 10, height: 10, borderRadius: 5 }]} />
-              <Ico name={MODE_ICON[mode]} size={15} color="#fff" />
-            </Pressable>
-          ) : (
-            <>
-              <View style={s.floatTopInner}>
-                <Pressable onPress={() => { showChrome(); setTopOpen(false); }} hitSlop={10} style={s.topCollapse}>
-                  <Svg width={14} height={14} viewBox="0 0 24 24" fill="none"><Path d="M18 15l-6-6-6 6" stroke="#fff" strokeWidth={2.4} strokeLinecap="round" strokeLinejoin="round" /></Svg>
-                </Pressable>
-                <Pressable onPress={() => { showChrome(); setModePickOpen(true); }} style={s.modeChip} hitSlop={4}>
-                  <Ico name={MODE_ICON[mode]} size={16} color="#fff" />
-                  <Text style={s.modeChipTxt} numberOfLines={1}>{modeLabel}</Text>
-                  <Svg width={12} height={12} viewBox="0 0 24 24" fill="none"><Path d="M6 9l6 6 6-6" stroke="rgba(255,255,255,0.6)" strokeWidth={2.4} strokeLinecap="round" strokeLinejoin="round" /></Svg>
-                </Pressable>
-                <Text
-                  style={[s.floatStatusTxt, toast && { color: toast.tone === 'bad' ? t.red : toast.tone === 'ok' ? t.green : t.label, fontWeight: '700' }]}
-                  numberOfLines={1}
-                >
-                  {toast ? toast.text : sub}
-                </Text>
-                <Pressable onPress={() => { showChrome(); setMenuOpen(true); }} hitSlop={10} style={s.menuBtn}>
-                  <Ico name="dots" size={18} color="#fff" />
-                </Pressable>
-              </View>
-              <View style={[s.floatBottomInner, { marginTop: 8, alignSelf: 'center' }]}>
-                <FloatBtn s={s} icon="cursor" on={precision} onPress={() => { showChrome(); const n = !precision; setPrecision(n); showToast(n ? 'Precision on — fine control' : 'Precision off', 'wait'); }} />
-                <FloatBtn s={s} icon="hand" on={dragMode} onPress={() => { showChrome(); setDragMode((v) => !v); }} />
-                <FloatBtn s={s} icon="plus" onPress={() => { showChrome(); zoomBy(1.6); }} />
-                <FloatBtn s={s} icon="minus" onPress={() => { showChrome(); zoomBy(1 / 1.6); }} />
-                {mode !== 'web' ? <FloatBtn s={s} icon="screens" onPress={() => { showChrome(); setScreenPickOpen(true); }} /> : null}
-                {zoom > 1.01 ? (
-                  <Pressable style={s.floatZoomChip} onPress={() => { showChrome(); applyZP(1, 0, 0); }}><Text style={s.floatZoomTxt}>{Math.round(zoom * 100)}%</Text></Pressable>
-                ) : null}
-              </View>
-            </>
-          )}
-        </Animated.View>
-
-        {/* ============ Web mode: address bar + tab rails — only when the top bar is expanded, so the page is clear ====== */}
-        {mode === 'web' && r.connected && topOpen ? (
-          <>
-            <Animated.View pointerEvents="box-none" style={[s.webUrlBar, { top: insets.top + 108, opacity: chromeOpacity }]}>
-              <View style={s.webUrlRow}>
-                <Ico name="globe" size={15} color="rgba(235,235,245,0.55)" />
-                <TextInput
-                  style={s.webUrlInput}
-                  value={webUrl}
-                  onChangeText={setWebUrl}
-                  onFocus={showChrome}
-                  placeholder={(r.webTabs.tabs[r.webTabs.active] && r.webTabs.tabs[r.webTabs.active].t) || 'Search or type a URL'}
-                  placeholderTextColor="rgba(235,235,245,0.45)"
-                  autoCapitalize="none" autoCorrect={false} returnKeyType="go" selectTextOnFocus
-                  onSubmitEditing={() => { if (webUrl.trim()) { r.webCmd('nav', webUrl.trim()); setWebUrl(''); } }}
-                />
-                <Pressable style={s.webUrlGo} onPress={() => { if (webUrl.trim()) { r.webCmd('nav', webUrl.trim()); setWebUrl(''); } }}><Ico name="enter" size={18} color="#fff" /></Pressable>
-              </View>
-            </Animated.View>
-            {r.webTabs.tabs.length > 1 ? (
-              <Animated.View pointerEvents="box-none" style={[s.webRailL, { opacity: chromeOpacity }]}>
-                <Pressable style={s.railBtn} onPress={() => { showChrome(); r.webCmd('tab', 'prev'); }}><Ico name="chevL" size={22} color="#fff" /></Pressable>
-                <Text style={s.railCount}>{(r.webTabs.active || 0) + 1}/{r.webTabs.tabs.length}</Text>
-              </Animated.View>
-            ) : null}
-            <Animated.View pointerEvents="box-none" style={[s.webRailR, { opacity: chromeOpacity }]}>
-              {r.webTabs.tabs.length > 1 ? <Pressable style={s.railBtn} onPress={() => { showChrome(); r.webCmd('tab', 'next'); }}><Ico name="chevR" size={22} color="#fff" /></Pressable> : null}
-              <Pressable style={[s.railBtn, s.railNew]} onPress={() => { showChrome(); r.webCmd('tab', 'new'); }}><Ico name="plus" size={20} color="#fff" /></Pressable>
-              {r.webTabs.tabs.length > 1 ? <Pressable style={s.railBtn} onPress={() => { showChrome(); r.webCmd('tab', 'close'); }}><Ico name="close" size={18} color="#fff" /></Pressable> : null}
-            </Animated.View>
-          </>
-        ) : null}
-
-        {/* ============ bottom: ONLY the typing bar — kept clear so typing is unobstructed ============ */}
-        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={[s.bottomDock, { paddingBottom: insets.bottom + 10 }]} pointerEvents="box-none">
-          <View style={s.typeBar}>
-            <Pressable style={s.typeBack} onPress={() => { showChrome(); fire('key', { text: 'BACKSPACE' }, null, { label: 'Backspace' }); }} hitSlop={8}><Ico name="backspace" size={22} color="#fff" /></Pressable>
-            <TextInput
-              style={s.typeInput}
-              value={barText}
-              onChangeText={setBarText}
-              onFocus={showChrome}
-              placeholder="Type to your PC…"
-              placeholderTextColor="rgba(235,235,245,0.4)"
-              autoCapitalize="none" autoCorrect={false} returnKeyType="send" blurOnSubmit={false}
-              onSubmitEditing={() => { if (barText) fire('type', { text: barText }, null, { label: 'Typing' }); fire('key', { text: 'ENTER' }, null, { label: 'Enter' }); setBarText(''); }}
-            />
-            <Pressable style={s.typeSend} onPress={() => { if (barText) { fire('type', { text: barText }, null, { label: 'Typing' }); setBarText(''); } }}><Ico name="send" size={20} color="#fff" /></Pressable>
-            <Pressable style={s.typeEnter} onPress={() => { if (barText) fire('type', { text: barText }, null, { label: 'Typing' }); fire('key', { text: 'ENTER' }, null, { label: 'Enter' }); setBarText(''); }}><Ico name="enter" size={20} color="#fff" /></Pressable>
-          </View>
-        </KeyboardAvoidingView>
       </View>
 
-      {/* ============ mode picker ============ */}
-      <Modal visible={modePickOpen} transparent animationType="fade" onRequestClose={() => setModePickOpen(false)}>
-        <Pressable style={s.keysBackdrop} onPress={() => setModePickOpen(false)}>
-          <Pressable style={s.keysCard} onPress={() => {}}>
-            <View style={s.sheetHead}><Text style={s.sheetTitle}>Switch to</Text><Pressable onPress={() => setModePickOpen(false)} hitSlop={8}><Text style={s.sheetDone}>Done</Text></Pressable></View>
-            {[['computer', 'Computer', 'Classic frames'], ['turbo', 'Turbo', 'Delta tiles · sharp'], ['video', 'Video', 'H.264 · smooth'], ['hybrid', 'Hybrid', 'Smooth video + crisp text'], ['super', 'Super', 'Own channel · trying for 1080p/15fps'], ['web', 'Web', 'Browser on the PC']].map(([m, label, hint]) => (
-              <Pressable key={m} style={s.modeRow} onPress={() => { setModePickOpen(false); setMode(m); }}>
-                <View style={[s.modeRowIcon, mode === m && { backgroundColor: t.blue }]}><Ico name={MODE_ICON[m]} size={18} color={mode === m ? '#fff' : t.label} /></View>
-                <View style={s.flex}>
-                  <Text style={[s.modeRowTxt, mode === m && { color: t.blue, fontWeight: '700' }]}>{label}</Text>
-                  <Text style={s.modeRowHint}>{hint}</Text>
-                </View>
-                {mode === m ? <Ico name="check" size={18} color={t.blue} /> : null}
-              </Pressable>
-            ))}
-          </Pressable>
-        </Pressable>
-      </Modal>
-
-      {/* ============ dropdown menu ============ */}
-      <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
-        <Pressable style={s.menuBackdrop} onPress={() => setMenuOpen(false)}>
-          <View style={[s.menuCard, { top: insets.top + 44, maxHeight: winH - insets.top - 110 }]}>
-            <ScrollView bounces={false}>
-              <MenuItem s={s} label={isSuper ? 'Restart Super' : isVideo ? 'Restart video' : isTurbo ? 'Repaint screen' : 'Refresh now'} onPress={doMenu(() => (isSuper ? restartSuper() : isVideo ? fire('vr', {}, null, { label: 'Restart video' }) : isTurbo ? fire('tr', {}, null, { label: 'Repaint' }) : fire('shot', {}, null, { label: 'Refresh' })))} />
-              <MenuItem s={s} label="Type text…" onPress={doMenu(() => setKbOpen(true))} />
-              <MenuItem s={s} label="Scroll up" onPress={doMenu(() => fire('wheel', { dy: -300 }, null, { label: 'Scroll up' }))} />
-              <MenuItem s={s} label="Scroll down" onPress={doMenu(() => fire('wheel', { dy: 300 }, null, { label: 'Scroll down' }))} />
-              {mode === 'web' ? (
-                <>
-                  <MenuItem s={s} label={`Picture: ${webVideoOn ? 'Smooth video (H.264)' : 'Screenshots (default)'}`} accent={webVideoOn}
-                    onPress={doMenu(() => { setWebVideoOn((v) => !v); showToast(!webVideoOn ? 'Smooth video on — H.264 of the page' : 'Back to screenshots', 'wait'); })} />
-                  <MenuItem s={s} label="Back" onPress={doMenu(() => fire('key', { text: 'BrowserBack' }, null, { label: 'Back' }))} />
-                  <MenuItem s={s} label="Reload" onPress={doMenu(() => fire('key', { text: 'BrowserReload' }, null, { label: 'Reload' }))} />
-                  <MenuItem s={s} label="Home" onPress={doMenu(() => fire('key', { text: 'BrowserHome' }, null, { label: 'Home' }))} />
-                </>
-              ) : (
-                <>
-                  <MenuItem s={s} label="Undo" onPress={doMenu(() => fire('key', { text: 'Undo' }, null, { label: 'Undo' }))} />
-                  <MenuItem s={s} label="Redo" onPress={doMenu(() => fire('key', { text: 'Redo' }, null, { label: 'Redo' }))} />
-                  <MenuItem s={s} label="Copy" onPress={doMenu(() => fire('key', { text: 'Copy' }, null, { label: 'Copy' }))} />
-                  <MenuItem s={s} label="Paste" onPress={doMenu(() => fire('key', { text: 'Paste' }, null, { label: 'Paste' }))} />
-                  <MenuItem s={s} label="Select all" onPress={doMenu(() => fire('key', { text: 'SelectAll' }, null, { label: 'Select all' }))} />
-                  <MenuItem s={s} label="Screens…" onPress={doMenu(() => setScreenPickOpen(true))} />
-                  {isSuper
-                    ? <MenuItem s={s} label="Restart Super" onPress={doMenu(() => restartSuper())} />
-                    : isVideo
-                    ? <MenuItem s={s} label="Restart video" onPress={doMenu(() => fire('vr', {}, null, { label: 'Restart video' }))} />
-                    : isTurbo
-                    ? <MenuItem s={s} label="Repaint screen" onPress={doMenu(() => fire('tr', {}, null, { label: 'Repaint' }))} />
-                    : <MenuItem s={s} label="HD boost" onPress={doMenu(() => fire('hd', {}, null, { label: 'HD boost' }))} />}
-                </>
-              )}
-              {zoom > 1.01 ? <MenuItem s={s} label="Reset zoom" onPress={doMenu(() => applyZP(1, 0, 0))} /> : null}
-              <MenuItem s={s} label="Gestures help" onPress={doMenu(() => showToast(mode === 'web' ? 'Tap the blue bar to type a URL · tap links · scroll with ▲▼ or a drag · pinch to zoom' : 'Move = mouse · tap = click · double-tap = double-click · hold = right-click · pinch = zoom · 2 fingers = pan', 'wait'))} />
-              {isSuper ? (
-                <MenuItem s={s} label={`Super quality: ${TQ_LABEL[r.cfg.superQ || 0]}`} accent
-                  onPress={doMenu(() => { const order = [0, 2, 4]; const n = order[(order.indexOf(r.cfg.superQ || 0) + 1) % 3]; r.setCfg({ superQ: n }); r.sendSuperFlag(true, n, 'full'); showToast(`Quality: ${TQ_LABEL[n]}`, 'wait'); })} />
-              ) : isVideo ? (
-                <MenuItem s={s} label={`Video quality: ${TQ_LABEL[r.cfg.videoQ || 0]}`} accent
-                  onPress={doMenu(() => { const order = [0, 2, 4]; const n = order[(order.indexOf(r.cfg.videoQ || 0) + 1) % 3]; r.setCfg({ videoQ: n }); fire('vq', { text: String(n) }, null, { label: `Quality: ${TQ_LABEL[n]}` }); })} />
-              ) : isTurbo ? (
-                <MenuItem s={s} label={`Turbo quality: ${TQ_LABEL[r.cfg.turboQ || 0]}`} accent
-                  onPress={doMenu(() => { const order = [0, 2, 4]; const n = order[(order.indexOf(r.cfg.turboQ || 0) + 1) % 3]; r.setCfg({ turboQ: n }); fire('tq', { text: String(n) }, null, { label: `Quality: ${TQ_LABEL[n]}` }); })} />
-              ) : (
-                <MenuItem s={s} label={`Picture: ${PIC_LABEL[picMode]}`} accent={picMode !== 'fast'}
-                  onPress={doMenu(() => { const order = ['fast', 'clear', 'text']; const n = order[(order.indexOf(picMode) + 1) % 3]; setPicMode(n); fire('quality', { text: n }, null, { label: `Picture: ${PIC_LABEL[n]}` }); })} />
-              )}
-              {mode === 'computer' ? (
-                <MenuItem s={s} label={`Frame packing: ${r.cfg.packing ? 'ON · smoother' : 'off'}`} accent={!!r.cfg.packing}
-                  onPress={doMenu(() => { const on = !r.cfg.packing; r.setCfg({ packing: on }); fire('pack', { text: on ? 'on' : 'off' }, null, { label: on ? 'Frame packing on' : 'Frame packing off' }); })} />
-              ) : null}
-              {r.connected && !r.signedIn ? <MenuItem s={s} label="Sign in to control" onPress={doMenu(r.beginSignIn)} /> : null}
-              <MenuItem s={s} label="Live Remote (faster, normal Wi-Fi)" onPress={doMenu(() => router.push('/remote'))} />
-              <MenuItem s={s} label="Error log" onPress={doMenu(() => setLogOpen(true))} />
-              <MenuItem s={s} label="Network test (CKAsset vs string)" onPress={doMenu(runNetworkTest)} />
-              <MenuItem s={s} label="Settings" onPress={doMenu(() => setSetupOpen(true))} />
-              {r.connected
-                ? <MenuItem s={s} label="Disconnect" danger last onPress={doMenu(r.disconnect)} />
-                : <MenuItem s={s} label="Connect" accent last disabled={needsSetup} onPress={doMenu(r.connect)} />}
-            </ScrollView>
+      {/* ---------- connecting / no picture ---------- */}
+      {showOverlay ? (
+        <View style={s.connectOverlay} pointerEvents="box-none">
+          <View style={s.connectCard}>
+            {!errish && !(cachedOnly && !r.connected) ? <ActivityIndicator color="#fff" /> : <Ico name="info" size={26} color={errish ? '#FF6B60' : '#fff'} />}
+            <Text style={s.connectTitle}>{errish ? 'Can’t reach iCloud' : usingVideo ? 'Starting video…' : `Connecting to ${deviceName}…`}</Text>
+            <Text style={s.connectHint}>
+              {errish ? shortErr(r.status)
+                : needsSetup ? 'Setup isn’t finished — open Session options → Settings.'
+                : mode === 'web' ? 'Waiting for the web browser on the PC (browser-agent.js).'
+                : isSuper ? 'Trying for 1080p/15fps on its own channel. The first picture takes a moment.'
+                : usingVideo ? 'Decoding the H.264 stream. The first picture takes a moment.'
+                : 'Waiting for the PC bridge (icloud-agent.js). If this takes long, check the PC is on.'}
+            </Text>
+            {!r.native ? <Text style={s.connectWarn}>This copy signs in through Apple’s web login, which expires every few minutes. Install the newest TestFlight build for the reliable path.</Text> : null}
+            <View style={s.connectBtns}>
+              <Pressable onPress={endSession} style={s.connectBtnGhost}><Text style={s.connectBtnGhostTxt}>Cancel</Text></Pressable>
+              {!r.connected ? <Pressable onPress={r.connect} style={s.connectBtn}><Text style={s.connectBtnTxt}>Retry</Text></Pressable> : null}
+              <Pressable onPress={() => setDrawerOpen(true)} style={s.connectBtnGhost}><Text style={s.connectBtnGhostTxt}>Options</Text></Pressable>
+            </View>
           </View>
-        </Pressable>
-      </Modal>
+        </View>
+      ) : null}
 
-      {/* ============ type text ============ */}
+      {/* ---------- toast (failures + things you asked for; plain clicks stay silent) ---------- */}
+      {toast ? (
+        <View pointerEvents="none" style={[s.toast, { top: insets.top + 10 }, toast.tone === 'bad' && s.toastBad, toast.tone === 'ok' && s.toastOk]}>
+          <Text style={s.toastTxt} numberOfLines={2}>{toast.text}</Text>
+        </View>
+      ) : null}
+      {zoom > 1.01 ? (
+        <Pressable style={[s.zoomChip, { top: insets.top + 10 }]} onPress={() => applyZP(1, 0, 0)}>
+          <Text style={s.zoomChipTxt}>{Math.round(zoom * 100)}%</Text><Ico name="close" size={13} color="#fff" sw={2.4} />
+        </Pressable>
+      ) : null}
+
+      {/* ---------- right-edge pull tab: always there, opens Session options (also when the button is hidden) ---------- */}
+      {!drawerOpen ? (
+        <Animated.View style={[s.edgeTabWrap, { opacity: chromeOpacity, top: winH * 0.42 }]}>
+          <Pressable onPress={() => { showChrome(); setDrawerOpen(true); }} hitSlop={{ left: 14, top: 10, bottom: 10 }} style={s.edgeTab}>
+            <Ico name="chevL" size={16} color="#fff" sw={2.6} />
+          </Pressable>
+        </Animated.View>
+      ) : null}
+
+      {/* ---------- floating action button ---------- */}
+      {fabShown && !kbActive && !drawerOpen ? (
+        <Animated.View style={[s.fabWrap, { bottom: insets.bottom + 18, right: insets.right + 18, opacity: fabOpen ? 1 : chromeOpacity }]} pointerEvents="box-none">
+          {fabOpen ? (
+            <>
+              <MiniFab s={s} icon="settings" label="Session options" onPress={() => { setFabOpen(false); setDrawerOpen(true); }} />
+              <MiniFab s={s} icon={precision ? 'hand' : 'trackpad'} label={precision ? 'Touch mode' : 'Trackpad mode'}
+                onPress={() => { setFabOpen(false); const n = !precision; setPrecision(n); showToast(n ? 'Trackpad mode — drag to move, tap to click' : 'Touch mode — tap where you want to click', 'wait'); }} />
+              <MiniFab s={s} icon="keyboard" label="Keyboard" onPress={openKeyboard} />
+            </>
+          ) : null}
+          <Pressable onPress={() => { tap(); showChrome(); setFabOpen((v) => !v); }} style={({ pressed }) => [s.fab, pressed && { transform: [{ scale: 0.94 }] }]}>
+            <Ico name={fabOpen ? 'close' : 'menu'} size={24} color="#fff" sw={2.4} />
+          </Pressable>
+        </Animated.View>
+      ) : null}
+
+      {/* ---------- hidden typing field + key row above the keyboard ---------- */}
+      <TextInput
+        ref={kbRef} value={kbVal} onChangeText={onKbText}
+        onSubmitEditing={() => sendKeyNow('ENTER', 'Enter')} blurOnSubmit={false}
+        autoCapitalize="none" autoCorrect={false} spellCheck={false} autoComplete="off" keyboardAppearance="dark"
+        style={s.hiddenInput} caretHidden contextMenuHidden
+      />
+      {kbActive ? (
+        <View style={[s.keyRow, { bottom: Platform.OS === 'ios' ? kbHeight : 0, paddingRight: insets.right + 6, paddingLeft: insets.left + 6 }]}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="always" contentContainerStyle={s.keyRowInner}>
+            <KeyChip s={s} label="Esc" onPress={() => sendKeyNow('ESC', 'Esc')} />
+            <KeyChip s={s} label="Tab" onPress={() => sendKeyNow('TAB', 'Tab')} />
+            <KeyChip s={s} label="Ctrl" on={mods.ctrl} onPress={() => setMods((m) => ({ ...m, ctrl: !m.ctrl }))} />
+            <KeyChip s={s} label="Alt" on={mods.alt} onPress={() => setMods((m) => ({ ...m, alt: !m.alt }))} />
+            <KeyChip s={s} label="Shift" on={mods.shift} onPress={() => setMods((m) => ({ ...m, shift: !m.shift }))} />
+            <KeyChip s={s} label="Win" on={mods.win} onPress={() => { if (mods.win) { setMods((m) => ({ ...m, win: false })); sendKeyNow('WIN', 'Win'); } else setMods((m) => ({ ...m, win: true })); }} />
+            <KeyChip s={s} label="←" onPress={() => sendKeyNow('LEFT', '←')} />
+            <KeyChip s={s} label="↑" onPress={() => sendKeyNow('UP', '↑')} />
+            <KeyChip s={s} label="↓" onPress={() => sendKeyNow('DOWN', '↓')} />
+            <KeyChip s={s} label="→" onPress={() => sendKeyNow('RIGHT', '→')} />
+            <KeyChip s={s} label="Del" onPress={() => sendKeyNow('DELETE', 'Delete')} />
+            <KeyChip s={s} label="Home" onPress={() => sendKeyNow('HOME', 'Home')} />
+            <KeyChip s={s} label="End" onPress={() => sendKeyNow('END', 'End')} />
+            <KeyChip s={s} label="More keys" onPress={() => { closeKeyboard(); setKeysOpen(true); }} />
+          </ScrollView>
+          <Pressable onPress={closeKeyboard} style={s.keyHide} hitSlop={6}><Ico name="kbdown" size={20} color="#fff" /></Pressable>
+        </View>
+      ) : null}
+
+      {/* ---------- Session options drawer ---------- */}
+      {drawerOpen ? <Pressable style={s.drawerBackdrop} onPress={() => setDrawerOpen(false)} /> : null}
+      <Animated.View pointerEvents={drawerOpen ? 'auto' : 'none'} style={[s.drawer, { width: drawerW, paddingTop: insets.top + 8, paddingBottom: insets.bottom, transform: [{ translateX: drawerTx }] }]}>
+        <View style={s.drawerHead}>
+          <Text style={s.drawerTitle}>Session options</Text>
+          <Pressable onPress={() => setDrawerOpen(false)} hitSlop={10} style={s.drawerClose}><Ico name="chevR" size={20} color={t.label} /></Pressable>
+        </View>
+        <ScrollView contentContainerStyle={{ paddingBottom: 24 }} keyboardShouldPersistTaps="handled">
+          <View style={s.statusCard}>
+            <View style={[s.devIcon, { backgroundColor: ACCENT, width: 38, height: 38 }]}><Ico name={device === 'web' ? 'globe' : 'monitor'} size={19} color="#fff" /></View>
+            <View style={s.flex}>
+              <Text style={s.statusName} numberOfLines={1}>{deviceName}</Text>
+              <View style={s.devStatusRow}><View style={[s.devDot, { backgroundColor: liveDot }]} /><Text style={s.devStatus} numberOfLines={1}>{sub}</Text></View>
+            </View>
+          </View>
+          <Pressable onPress={endSession} style={({ pressed }) => [s.disconnectBtn, pressed && { opacity: 0.7 }]}>
+            <Ico name="power" size={17} color="#D93025" /><Text style={s.disconnectTxt}>Disconnect</Text>
+          </Pressable>
+
+          {device === 'pc' ? (
+            <Section s={s} t={t} title="Display" open={secOpen.display} onToggle={() => toggleSec('display')}>
+              {PC_MODES.map(([m, label, hint]) => (
+                <Pressable key={m} style={s.radioRow} onPress={() => { choosePcMode(m); showToast(`${label} mode`, 'wait'); }}>
+                  <View style={[s.radio, mode === m && s.radioOn]}>{mode === m ? <View style={s.radioDot} /> : null}</View>
+                  <View style={s.flex}>
+                    <Text style={[s.rowLabel, mode === m && { color: ACCENT, fontWeight: '700' }]}>{label}</Text>
+                    <Text style={s.rowHint}>{hint}</Text>
+                  </View>
+                </Pressable>
+              ))}
+              {qualityRow()}
+              <Text style={s.miniHead}>Screens</Text>
+              <View style={s.chipGrid}>
+                {[['0', 'Screen 1'], ['1', 'Screen 2'], ['2', 'Screen 3'], ['full', 'All screens']].map(([v, label]) => (
+                  <Pressable key={v} style={s.chip} onPress={() => announce('view', { text: v }, label)}><Text style={s.chipTxt}>{label}</Text></Pressable>
+                ))}
+                <Pressable style={s.chip} onPress={() => announce('view', {}, 'Next screen')}><Text style={s.chipTxt}>Next</Text></Pressable>
+              </View>
+              <Row s={s} icon="refresh" label={isSuper ? 'Restart Super' : isVideo ? 'Restart video' : isTurbo ? 'Repaint screen' : 'Refresh now'}
+                onPress={() => (isSuper ? restartSuper() : isVideo ? announce('vr', {}, 'Restarting video') : isTurbo ? announce('tr', {}, 'Repainting') : announce('shot', {}, 'Refreshing'))} />
+              {mode === 'computer' ? <Row s={s} icon="eye" label="HD boost" hint="One extra-sharp frame" onPress={() => announce('hd', {}, 'HD boost')} /> : null}
+            </Section>
+          ) : (
+            <Section s={s} t={t} title="Web browser" open={secOpen.web} onToggle={() => toggleSec('web')}>
+              <View style={s.urlRow}>
+                <Ico name="globe" size={16} color={t.label3} />
+                <TextInput
+                  style={s.urlInput} value={webUrl} onChangeText={setWebUrl}
+                  placeholder={(r.webTabs.tabs[r.webTabs.active] && r.webTabs.tabs[r.webTabs.active].t) || 'Search or type a URL'}
+                  placeholderTextColor={t.label3} autoCapitalize="none" autoCorrect={false} returnKeyType="go" selectTextOnFocus
+                  onSubmitEditing={() => { if (webUrl.trim()) { r.webCmd('nav', webUrl.trim()); setWebUrl(''); setDrawerOpen(false); } }}
+                />
+              </View>
+              <View style={s.chipGrid}>
+                <Pressable style={s.chip} onPress={() => fire('key', { text: 'BrowserBack' }, null, { label: 'Back' })}><Text style={s.chipTxt}>Back</Text></Pressable>
+                <Pressable style={s.chip} onPress={() => fire('key', { text: 'BrowserReload' }, null, { label: 'Reload' })}><Text style={s.chipTxt}>Reload</Text></Pressable>
+                <Pressable style={s.chip} onPress={() => fire('key', { text: 'BrowserHome' }, null, { label: 'Home' })}><Text style={s.chipTxt}>Home</Text></Pressable>
+              </View>
+              <Text style={s.miniHead}>Tabs {r.webTabs.tabs.length ? `· ${(r.webTabs.active || 0) + 1} of ${r.webTabs.tabs.length}` : ''}</Text>
+              <View style={s.chipGrid}>
+                <Pressable style={s.chip} onPress={() => r.webCmd('tab', 'prev')}><Text style={s.chipTxt}>‹ Prev</Text></Pressable>
+                <Pressable style={s.chip} onPress={() => r.webCmd('tab', 'next')}><Text style={s.chipTxt}>Next ›</Text></Pressable>
+                <Pressable style={[s.chip, s.chipAccent]} onPress={() => r.webCmd('tab', 'new')}><Text style={[s.chipTxt, { color: '#fff' }]}>New tab</Text></Pressable>
+                <Pressable style={s.chip} onPress={() => r.webCmd('tab', 'close')}><Text style={s.chipTxt}>Close tab</Text></Pressable>
+              </View>
+              <Row s={s} icon="film" label="Smooth video" hint="H.264 of the page instead of screenshots" right={<Switch value={webVideoOn} onValueChange={setWebVideoOn} />} />
+            </Section>
+          )}
+
+          <Section s={s} t={t} title="Input controls" open={secOpen.input} onToggle={() => toggleSec('input')}>
+            <View style={s.segWrap}>
+              <Pressable style={[s.segBtn, !precision && s.segOn]} onPress={() => setPrecision(false)}><Ico name="hand" size={16} color={!precision ? '#fff' : t.label} /><Text style={[s.segTxt, !precision && { color: '#fff' }]}>Touch</Text></Pressable>
+              <Pressable style={[s.segBtn, precision && s.segOn]} onPress={() => setPrecision(true)}><Ico name="trackpad" size={16} color={precision ? '#fff' : t.label} /><Text style={[s.segTxt, precision && { color: '#fff' }]}>Trackpad</Text></Pressable>
+            </View>
+            <Text style={s.rowHint}>{precision ? 'Drag anywhere to move the pointer finely; tap clicks where the pointer is.' : 'Tap where you want to click; hold to right-click; drag moves the pointer.'}</Text>
+            <Row s={s} icon="hand" label="Drag mode" hint="A drag holds the mouse button (select, move windows)" right={<Switch value={dragMode} onValueChange={setDragMode} />} />
+            <Row s={s} icon="menu" label="Show action button" right={<Switch value={fabShown} onValueChange={setFabShown} />} />
+            <Row s={s} icon="keyboard" label="Show keyboard" onPress={drawerDo(openKeyboard)} />
+            <Row s={s} icon="enter" label="Type text…" hint="Write a whole line, then send it" onPress={drawerDo(() => setKbOpen(true))} />
+            <View style={s.chipGrid}>
+              <Pressable style={s.chip} onPress={() => zoomBy(1.6)}><Text style={s.chipTxt}>Zoom in</Text></Pressable>
+              <Pressable style={s.chip} onPress={() => zoomBy(1 / 1.6)}><Text style={s.chipTxt}>Zoom out</Text></Pressable>
+              <Pressable style={s.chip} onPress={() => applyZP(1, 0, 0)}><Text style={s.chipTxt}>Fit screen</Text></Pressable>
+              <Pressable style={s.chip} onPress={() => fire('wheel', { dy: -300 }, null, { label: 'Scroll up' })}><Text style={s.chipTxt}>Scroll ↑</Text></Pressable>
+              <Pressable style={s.chip} onPress={() => fire('wheel', { dy: 300 }, null, { label: 'Scroll down' })}><Text style={s.chipTxt}>Scroll ↓</Text></Pressable>
+            </View>
+          </Section>
+
+          <Section s={s} t={t} title="Keys & shortcuts" open={secOpen.keys} onToggle={() => toggleSec('keys')}>
+            <View style={s.chipGrid}>
+              {[['Task Manager', 'TASKMGR'],['Win', 'WIN'], ['Alt+Tab', 'ALTTAB'], ['Esc', 'ESC'], ['Undo', 'CTRL+Z'], ['Redo', 'CTRL+Y'], ['Copy', 'CTRL+C'], ['Paste', 'CTRL+V'], ['Select all', 'CTRL+A'], ['Save', 'CTRL+S'], ['Find', 'CTRL+F'], ['Show desktop', 'WIN+D']].map(([label, name]) => (
+                <Pressable key={name} style={s.chip} onPress={() => announce('key', { text: name }, label)}><Text style={s.chipTxt}>{label}</Text></Pressable>
+              ))}
+            </View>
+            <Row s={s} icon="keyboard" label="All keys…" onPress={drawerDo(() => setKeysOpen(true))} />
+          </Section>
+
+          <Section s={s} t={t} title="Help & diagnostics" open={secOpen.more} onToggle={() => toggleSec('more')}>
+            <Text style={s.rowHint}>Tap = click · double-tap = double-click · hold = right-click · drag = move · pinch = zoom · two fingers = pan.</Text>
+            {r.connected && !r.signedIn ? <Row s={s} icon="lock" label="Sign in to control" onPress={drawerDo(r.beginSignIn)} /> : null}
+            <Row s={s} icon="log" label="Error log" onPress={drawerDo(() => setLogOpen(true))} />
+            <Row s={s} icon="gauge" label="Network test" hint="CKAsset vs string field, ~2MB" onPress={drawerDo(runNetworkTest)} />
+            <Row s={s} icon="settings" label="Settings" onPress={drawerDo(() => setSetupOpen(true))} />
+            <Row s={s} icon="monitor" label="Live Remote (normal Wi-Fi)" onPress={drawerDo(() => { endSession(); router.push('/remote'); })} />
+            {remembered ? <Row s={s} icon="lock" label="Forget my PIN on this device" onPress={forgetPin} /> : null}
+          </Section>
+        </ScrollView>
+      </Animated.View>
+
+      {/* ---------- type text sheet ---------- */}
       <Modal visible={kbOpen} transparent animationType="slide" onRequestClose={() => setKbOpen(false)}>
         <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={s.kbWrap}>
           <View style={s.sheet}>
@@ -802,18 +1057,18 @@ export default function ICloudRemoteScreen() {
         </KeyboardAvoidingView>
       </Modal>
 
-      {/* ============ keys ============ */}
+      {/* ---------- all keys ---------- */}
       <Modal visible={keysOpen} transparent animationType="fade" onRequestClose={() => setKeysOpen(false)}>
         <Pressable style={s.keysBackdrop} onPress={() => setKeysOpen(false)}>
           <Pressable style={s.keysCard} onPress={() => {}}>
             <View style={s.sheetHead}><Text style={s.sheetTitle}>Keys</Text><Pressable onPress={() => setKeysOpen(false)} hitSlop={8}><Text style={s.sheetDone}>Done</Text></Pressable></View>
-            <ScrollView style={{ maxHeight: 440 }} showsVerticalScrollIndicator={false}>
+            <ScrollView style={{ maxHeight: winH * 0.6 }} showsVerticalScrollIndicator={false}>
               {KEY_GROUPS.map(([group, ks]) => (
                 <View key={group} style={{ marginBottom: 12 }}>
                   <Text style={s.keyGroupLabel}>{group}</Text>
                   <View style={s.keyGrid}>
                     {ks.map(([label, name]) => (
-                      <Pressable key={name} style={s.keyBtn} onPress={() => fire('key', { text: name }, null, { label })}><Text style={s.keyTxt}>{label}</Text></Pressable>
+                      <Pressable key={name} style={s.keyBtn} onPress={() => { tap(); fire('key', { text: name }, null, { label }); }}><Text style={s.keyTxt}>{label}</Text></Pressable>
                     ))}
                   </View>
                 </View>
@@ -823,27 +1078,32 @@ export default function ICloudRemoteScreen() {
         </Pressable>
       </Modal>
 
-      {/* ============ screen picker (multi-monitor) ============ */}
-      <Modal visible={screenPickOpen} transparent animationType="fade" onRequestClose={() => setScreenPickOpen(false)}>
-        <Pressable style={s.keysBackdrop} onPress={() => setScreenPickOpen(false)}>
-          <Pressable style={s.keysCard} onPress={() => {}}>
-            <View style={s.sheetHead}><Text style={s.sheetTitle}>Screens</Text><Pressable onPress={() => setScreenPickOpen(false)} hitSlop={8}><Text style={s.sheetDone}>Done</Text></Pressable></View>
-            <Text style={s.fieldHint}>Pick a monitor to view, or see them all at once. Options past your monitor count simply do nothing.</Text>
-            {[['0', 'monitor', 'Screen 1'], ['1', 'monitor', 'Screen 2'], ['2', 'monitor', 'Screen 3'], ['full', 'screens', 'All screens at once']].map(([v, icon, label]) => (
-              <Pressable key={v} style={s.modeRow} onPress={() => { setScreenPickOpen(false); fire('view', { text: v }, null, { label }); }}>
-                <View style={s.modeRowIcon}><Ico name={icon} size={18} color={t.label} /></View>
-                <Text style={s.modeRowTxt}>{label}</Text>
-              </Pressable>
-            ))}
-            <Pressable style={s.modeRow} onPress={() => { setScreenPickOpen(false); fire('view', {}, null, { label: 'Next screen' }); }}>
-              <View style={s.modeRowIcon}><Ico name="refresh" size={18} color={t.blue} /></View>
-              <Text style={[s.modeRowTxt, { color: t.blue }]}>Next screen</Text>
-            </Pressable>
-          </Pressable>
-        </Pressable>
-      </Modal>
+      {renderSettings()}
+      {renderLog()}
 
-      {/* ============ settings ============ */}
+      {/* ---------- Apple sign-in (web path) ---------- */}
+      <Modal visible={!!r.authUrl} animationType="slide" onRequestClose={() => r.completeSignIn(null)}>
+        <SafeAreaView style={s.authSafe} edges={['top']}>
+          <View style={s.authHead}>
+            <Text style={s.sheetTitle}>Sign in to iCloud</Text>
+            <Pressable onPress={() => r.completeSignIn(null)}><Text style={s.sheetDone}>Close</Text></Pressable>
+          </View>
+          {r.authUrl ? (
+            <WebView
+              source={{ uri: r.authUrl }}
+              injectedJavaScript={CAPTURE_JS}
+              onMessage={(e) => { try { const d = JSON.parse(e.nativeEvent.data); if (d.t === 'cwt' && d.v) r.completeSignIn(d.v); } catch (err) {} }}
+              onShouldStartLoadWithRequest={(req) => { const tk = tokenFromUrl(req.url); if (tk) { r.completeSignIn(tk); return false; } return true; }}
+              onNavigationStateChange={(nav) => { const tk = tokenFromUrl(nav.url); if (tk) r.completeSignIn(tk); }}
+            />
+          ) : null}
+        </SafeAreaView>
+      </Modal>
+    </View>
+  );
+
+  function renderSettings() {
+    return (
       <Modal visible={setupOpen} transparent animationType="slide" onRequestClose={() => setSetupOpen(false)}>
         <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={s.kbWrap}>
           <View style={[s.sheet, { maxHeight: '85%' }]}>
@@ -888,8 +1148,11 @@ export default function ICloudRemoteScreen() {
           </View>
         </KeyboardAvoidingView>
       </Modal>
+    );
+  }
 
-      {/* ============ error log ============ */}
+  function renderLog() {
+    return (
       <Modal visible={logOpen} transparent animationType="slide" onRequestClose={() => setLogOpen(false)}>
         <View style={s.kbWrap}>
           <View style={[s.sheet, { maxHeight: '82%' }]}>
@@ -913,33 +1176,61 @@ export default function ICloudRemoteScreen() {
           </View>
         </View>
       </Modal>
+    );
+  }
+}
 
-      {/* ============ Apple sign-in (web path) ============ */}
-      <Modal visible={!!r.authUrl} animationType="slide" onRequestClose={() => r.completeSignIn(null)}>
-        <SafeAreaView style={s.authSafe} edges={['top']}>
-          <View style={s.authHead}>
-            <Text style={s.sheetTitle}>Sign in to iCloud</Text>
-            <Pressable onPress={() => r.completeSignIn(null)}><Text style={s.sheetDone}>Close</Text></Pressable>
-          </View>
-          {r.authUrl ? (
-            <WebView
-              source={{ uri: r.authUrl }}
-              injectedJavaScript={CAPTURE_JS}
-              onMessage={(e) => { try { const d = JSON.parse(e.nativeEvent.data); if (d.t === 'cwt' && d.v) r.completeSignIn(d.v); } catch (err) {} }}
-              onShouldStartLoadWithRequest={(req) => { const tk = tokenFromUrl(req.url); if (tk) { r.completeSignIn(tk); return false; } return true; }}
-              onNavigationStateChange={(nav) => { const tk = tokenFromUrl(nav.url); if (tk) r.completeSignIn(tk); }}
-            />
-          ) : null}
-        </SafeAreaView>
-      </Modal>
+function Section({ s, t, title, open, onToggle, children }) {
+  return (
+    <View style={s.section}>
+      <Pressable onPress={onToggle} style={s.sectionHeadRow} hitSlop={4}>
+        <Text style={s.sectionTitle}>{title}</Text>
+        <View style={{ transform: [{ rotate: open ? '180deg' : '0deg' }] }}><Ico name="chevD" size={18} color={t.label2} /></View>
+      </Pressable>
+      {open ? <View style={s.sectionBody}>{children}</View> : null}
     </View>
   );
 }
-
-function MenuItem({ s, label, onPress, danger, accent, last, disabled }) {
+function Row({ s, icon, label, hint, onPress, right }) {
   return (
-    <Pressable onPress={onPress} disabled={disabled} style={({ pressed }) => [s.menuItem, !last && s.menuSep, pressed && { opacity: 0.55 }, disabled && { opacity: 0.35 }]}>
-      <Text style={[s.menuTxt, danger && { color: s.red }, accent && { color: s.blue, fontWeight: '700' }]}>{label}</Text>
+    <Pressable onPress={onPress} disabled={!onPress && !right} style={({ pressed }) => [s.optRow, pressed && onPress && { opacity: 0.6 }]}>
+      <View style={s.optIcon}><Ico name={icon} size={18} color={s.iconColor} /></View>
+      <View style={s.flex}>
+        <Text style={s.rowLabel}>{label}</Text>
+        {hint ? <Text style={s.rowHint}>{hint}</Text> : null}
+      </View>
+      {right || null}
+    </Pressable>
+  );
+}
+function Seg({ s, label, opts, value, onPick }) {
+  return (
+    <View style={{ gap: 6, marginTop: 4 }}>
+      <Text style={s.miniHead}>{label}</Text>
+      <View style={s.segWrap}>
+        {opts.map(([v, l]) => (
+          <Pressable key={String(v)} style={[s.segBtn, value === v && s.segOn]} onPress={() => onPick(v)}>
+            <Text style={[s.segTxt, value === v && { color: '#fff' }]}>{l}</Text>
+          </Pressable>
+        ))}
+      </View>
+    </View>
+  );
+}
+function MiniFab({ s, icon, label, onPress }) {
+  return (
+    <View style={s.miniFabRow}>
+      <View style={s.miniFabLabel}><Text style={s.miniFabLabelTxt}>{label}</Text></View>
+      <Pressable onPress={() => { tap(); onPress(); }} style={({ pressed }) => [s.miniFab, pressed && { opacity: 0.75 }]}>
+        <Ico name={icon} size={20} color="#3C4043" />
+      </Pressable>
+    </View>
+  );
+}
+function KeyChip({ s, label, onPress, on }) {
+  return (
+    <Pressable onPress={() => { tap(); onPress(); }} style={({ pressed }) => [s.keyChip, on && s.keyChipOn, pressed && { opacity: 0.6 }]}>
+      <Text style={[s.keyChipTxt, on && { color: '#fff' }]}>{label}</Text>
     </Pressable>
   );
 }
@@ -951,154 +1242,156 @@ function Field({ s, label, value, onChange, placeholder }) {
     </View>
   );
 }
-function DockBtn({ s, glyph, label, onPress, on }) {
-  return (
-    <Pressable onPress={onPress} style={({ pressed }) => [s.dockBtn, on && s.dockBtnOn, pressed && { opacity: 0.6 }]}>
-      <Text style={[s.dockGlyph, on && s.dockOnTxt]}>{glyph}</Text>
-      <Text style={[s.dockLabel, on && s.dockOnTxt]}>{label}</Text>
-    </Pressable>
-  );
-}
-function FloatBtn({ s, icon, onPress, on, wide }) {
-  return (
-    <Pressable onPress={onPress} style={({ pressed }) => [s.floatBtn, wide && s.floatBtnWide, on && s.floatBtnOn, pressed && { opacity: 0.6 }]}>
-      <Ico name={icon} size={20} color="#fff" />
-    </Pressable>
-  );
-}
 
 const styles = (t) => {
+  const surface = t.dark ? '#202124' : '#FFFFFF';
   const st = StyleSheet.create({
-    safe: { flex: 1, backgroundColor: t.bg },
     flex: { flex: 1 },
-    center: { alignItems: 'center', justifyContent: 'center', padding: 24, gap: 6 },
 
-    topBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 8, gap: 10 },
-    dotRow: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 7 },
-    dot: { width: 8, height: 8, borderRadius: 4 },
-    topTxt: { flex: 1, color: t.label2, fontSize: 11 },
-    menuBtn: { backgroundColor: 'rgba(255,255,255,0.1)', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 8 },
-    menuDots: { color: '#fff', fontSize: 14, fontWeight: '800', letterSpacing: 1 },
-    tabRow: { flexDirection: 'row', gap: 8, paddingHorizontal: 14, paddingBottom: 8 },
-    tabBtn: { flex: 1, alignItems: 'center', paddingVertical: 9, borderRadius: 10, backgroundColor: t.card, borderWidth: StyleSheet.hairlineWidth, borderColor: t.sep },
-    tabBtnOn: { backgroundColor: t.blue, borderColor: t.blue },
-    tabTxt: { color: t.label2, fontSize: 13.5, fontWeight: '700' },
-    tabTxtOn: { color: '#fff' },
+    // ---- device list ----
+    listRoot: { flex: 1, backgroundColor: t.dark ? '#121212' : '#F8F9FA' },
+    appBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, paddingTop: 10, paddingBottom: 6, gap: 6 },
+    appTitle: { flex: 1, fontSize: 22, fontWeight: '500', color: t.label, letterSpacing: 0.1 },
+    appBarBtn: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
+    listBody: { paddingHorizontal: 16, paddingBottom: 40, maxWidth: 720, width: '100%', alignSelf: 'center' },
+    sectionHead: { fontSize: 14, fontWeight: '600', color: t.label2, marginTop: 14, marginBottom: 10, marginLeft: 4 },
+    cardGroup: { backgroundColor: surface, borderRadius: 12, overflow: 'hidden', borderWidth: StyleSheet.hairlineWidth, borderColor: t.dark ? '#3C4043' : '#DADCE0' },
+    devRow: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingHorizontal: 16, paddingVertical: 14 },
+    devSep: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: t.dark ? '#3C4043' : '#E8EAED' },
+    devIcon: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
+    devName: { fontSize: 16, fontWeight: '500', color: t.label },
+    devStatusRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 3 },
+    devDot: { width: 8, height: 8, borderRadius: 4 },
+    devStatus: { fontSize: 13, color: t.label2, flexShrink: 1 },
+    listNote: { color: t.label3, fontSize: 12, lineHeight: 17, marginTop: 10, marginHorizontal: 6 },
+    infoCard: { flexDirection: 'row', gap: 12, alignItems: 'flex-start', backgroundColor: surface, borderRadius: 12, padding: 14, marginTop: 18, borderWidth: StyleSheet.hairlineWidth, borderColor: t.dark ? '#3C4043' : '#DADCE0' },
+    infoTxt: { flex: 1, color: t.label2, fontSize: 13, lineHeight: 19 },
+    linkBtn: { paddingVertical: 12, paddingHorizontal: 6 },
+    linkTxt: { color: ACCENT, fontSize: 15, fontWeight: '500' },
 
+    // ---- PIN dialog ----
+    dlgBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', alignItems: 'center', justifyContent: 'center', padding: 24 },
+    dlg: { width: '100%', maxWidth: 380, backgroundColor: surface, borderRadius: 16, padding: 22, alignItems: 'stretch' },
+    dlgIcon: { alignSelf: 'center', width: 48, height: 48, borderRadius: 24, backgroundColor: t.dark ? 'rgba(26,115,232,0.18)' : '#E8F0FE', alignItems: 'center', justifyContent: 'center', marginBottom: 10 },
+    dlgTitle: { fontSize: 20, fontWeight: '500', color: t.label, textAlign: 'center' },
+    dlgSub: { fontSize: 14, color: t.label2, textAlign: 'center', marginTop: 4, marginBottom: 16 },
+    pinInput: { borderWidth: 1.5, borderColor: ACCENT, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 12, fontSize: 22, letterSpacing: 8, color: t.label, textAlign: 'center', marginBottom: 10 },
+    pinEmpty: { letterSpacing: 0, fontSize: 16 },
+    pinErr: { color: '#D93025', fontSize: 13, textAlign: 'center', marginBottom: 6 },
+    checkRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8 },
+    checkBox: { width: 20, height: 20, borderRadius: 4, borderWidth: 2, borderColor: t.label3, alignItems: 'center', justifyContent: 'center' },
+    checkTxt: { color: t.label, fontSize: 14 },
+    dlgBtns: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 14 },
+    dlgBtnFlat: { paddingHorizontal: 16, paddingVertical: 10, borderRadius: 8 },
+    dlgBtnFlatTxt: { color: ACCENT, fontSize: 15, fontWeight: '600' },
+    dlgBtn: { backgroundColor: ACCENT, paddingHorizontal: 22, paddingVertical: 10, borderRadius: 8 },
+    dlgBtnTxt: { color: '#fff', fontSize: 15, fontWeight: '600' },
+
+    // ---- session ----
+    sessRoot: { flex: 1, backgroundColor: '#000' },
     screenWrap: { flex: 1, backgroundColor: '#000', alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
-
-    // Chrome-Remote-Desktop-style floating pills: the canvas fills the whole screen; these float over it
-    // and fade to a translucent ghost when idle (see showChrome), so the picture — not the UI — dominates.
-    floatTop: { position: 'absolute', left: 10, right: 10 },
-    floatTopInner: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: 'rgba(10,10,12,0.92)', borderRadius: 999, paddingLeft: 6, paddingRight: 6, paddingVertical: 6, borderWidth: 1, borderColor: 'rgba(255,255,255,0.18)' },
-    topDot: { flexDirection: 'row', alignItems: 'center', gap: 6, alignSelf: 'center', backgroundColor: 'rgba(10,10,12,0.92)', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 8, borderWidth: 1, borderColor: 'rgba(255,255,255,0.2)' },
-    topCollapse: { width: 30, height: 30, borderRadius: 999, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.1)' },
-    modeChip: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'rgba(255,255,255,0.1)', borderRadius: 999, paddingHorizontal: 10, paddingVertical: 6 },
-    modeChipTxt: { color: '#fff', fontSize: 13, fontWeight: '700' },
-    modeChipCaret: { color: 'rgba(255,255,255,0.55)', fontSize: 10 },
-    floatStatusTxt: { flex: 1, color: 'rgba(255,255,255,0.72)', fontSize: 11, textAlign: 'center' },
-    bottomDock: { position: 'absolute', left: 0, right: 0, bottom: 0, alignItems: 'center' },
-    floatBottomInner: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'rgba(10,10,12,0.9)', borderRadius: 999, padding: 6, borderWidth: 1, borderColor: 'rgba(255,255,255,0.18)' },
-    floatBtn: { width: 44, height: 44, borderRadius: 999, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.08)' },
-    floatBtnWide: { width: 54 },
-    floatBtnOn: { backgroundColor: '#5B6CFF' },
-    floatZoomChip: { backgroundColor: 'rgba(255,255,255,0.1)', borderRadius: 999, paddingHorizontal: 12, height: 44, alignItems: 'center', justifyContent: 'center' },
-    floatZoomTxt: { color: '#fff', fontSize: 12, fontWeight: '700' },
-    // persistent typing bar — solid black, always visible; backspace / type / send / enter all wired to the PC
-    typeBar: { flexDirection: 'row', alignItems: 'center', gap: 8, width: '94%', maxWidth: 580, backgroundColor: '#000', borderRadius: 16, paddingHorizontal: 8, paddingVertical: 8, borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.28)' },
-    typeBack: { width: 44, height: 40, borderRadius: 11, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.16)' },
-    typeInput: { flex: 1, color: '#ffffff', fontSize: 16, fontWeight: '500', paddingHorizontal: 8, paddingVertical: 9 },
-    typeSend: { width: 46, height: 40, borderRadius: 11, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.18)' },
-    typeEnter: { width: 52, height: 40, borderRadius: 11, alignItems: 'center', justifyContent: 'center', backgroundColor: '#5B6CFF' },
-    // Web mode: address bar (top) + tab switching on side rails (clear of the page content)
-    webUrlBar: { position: 'absolute', left: 10, right: 10 },
-    webUrlRow: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: '#000', borderRadius: 12, paddingHorizontal: 12, paddingVertical: 6, borderWidth: 1, borderColor: 'rgba(255,255,255,0.2)' },
-    webUrlInput: { flex: 1, color: '#fff', fontSize: 14, paddingHorizontal: 2, paddingVertical: 7 },
-    webUrlGo: { width: 40, height: 34, borderRadius: 9, alignItems: 'center', justifyContent: 'center', backgroundColor: '#5B6CFF' },
-    webRailL: { position: 'absolute', left: 8, top: '42%', alignItems: 'center', gap: 6 },
-    webRailR: { position: 'absolute', right: 8, top: '38%', alignItems: 'center', gap: 8 },
-    railBtn: { width: 46, height: 46, borderRadius: 999, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(10,10,12,0.9)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.2)' },
-    railNew: { backgroundColor: '#5B6CFF', borderColor: '#5B6CFF' },
-    railCount: { color: '#fff', fontSize: 11, fontWeight: '700', backgroundColor: 'rgba(10,10,12,0.9)', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999, overflow: 'hidden' },
-    // mode picker rows
-    modeRow: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 12 },
-    modeRowIcon: { width: 38, height: 38, borderRadius: 11, alignItems: 'center', justifyContent: 'center', backgroundColor: t.fill },
-    modeRowTxt: { color: t.label, fontSize: 16, fontWeight: '600' },
-    modeRowHint: { color: t.label3, fontSize: 12, marginTop: 1 },
     frame: { width: '100%', height: '100%' },
-    dock: { backgroundColor: t.bg, flexGrow: 0 },
-    dockRow: { paddingHorizontal: 10, paddingVertical: 7, gap: 7, alignItems: 'center' },
-    dockBtn: { minWidth: 54, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 12, backgroundColor: t.card, borderWidth: StyleSheet.hairlineWidth, borderColor: t.sep, alignItems: 'center' },
-    dockBtnOn: { backgroundColor: t.blue, borderColor: t.blue },
-    dockGlyph: { color: t.label, fontSize: 16, lineHeight: 20 },
-    dockLabel: { color: t.label3, fontSize: 9, fontWeight: '600', marginTop: 1 },
-    dockOnTxt: { color: '#fff' },
+    ring: { position: 'absolute', width: 32, height: 32, borderRadius: 16, borderWidth: 2.5 },
+    ringSmall: { width: 18, height: 18, borderRadius: 9, borderWidth: 2 },
+    connectOverlay: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', padding: 24 },
+    connectCard: { alignItems: 'center', gap: 8, maxWidth: 340, padding: 22, borderRadius: 16, backgroundColor: 'rgba(32,33,36,0.92)' },
+    connectTitle: { color: '#fff', fontSize: 17, fontWeight: '500', textAlign: 'center', marginTop: 4 },
+    connectHint: { color: '#BDC1C6', fontSize: 13, textAlign: 'center', lineHeight: 18 },
+    connectWarn: { color: '#FDD663', fontSize: 12, textAlign: 'center', lineHeight: 17 },
+    connectBtns: { flexDirection: 'row', gap: 8, marginTop: 10 },
+    connectBtn: { backgroundColor: ACCENT, paddingHorizontal: 18, paddingVertical: 9, borderRadius: 8 },
+    connectBtnTxt: { color: '#fff', fontWeight: '600', fontSize: 14 },
+    connectBtnGhost: { paddingHorizontal: 14, paddingVertical: 9, borderRadius: 8, borderWidth: 1, borderColor: 'rgba(255,255,255,0.3)' },
+    connectBtnGhostTxt: { color: '#E8EAED', fontWeight: '600', fontSize: 14 },
+    toast: { position: 'absolute', alignSelf: 'center', maxWidth: '86%', backgroundColor: 'rgba(32,33,36,0.94)', borderRadius: 8, paddingHorizontal: 14, paddingVertical: 9 },
+    toastOk: { backgroundColor: 'rgba(24,128,56,0.94)' },
+    toastBad: { backgroundColor: 'rgba(197,34,31,0.95)' },
+    toastTxt: { color: '#fff', fontSize: 13, fontWeight: '500', textAlign: 'center' },
+    zoomChip: { position: 'absolute', left: 12, flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'rgba(32,33,36,0.85)', borderRadius: 999, paddingHorizontal: 11, paddingVertical: 6 },
+    zoomChipTxt: { color: '#fff', fontSize: 12, fontWeight: '600' },
+    edgeTabWrap: { position: 'absolute', right: 0 },
+    edgeTab: { width: 22, height: 56, borderTopLeftRadius: 10, borderBottomLeftRadius: 10, backgroundColor: 'rgba(32,33,36,0.8)', alignItems: 'center', justifyContent: 'center' },
+    fabWrap: { position: 'absolute', alignItems: 'flex-end', gap: 14 },
+    fab: { width: 56, height: 56, borderRadius: 28, backgroundColor: ACCENT, alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 8, shadowOffset: { width: 0, height: 4 }, elevation: 8 },
+    miniFabRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginRight: 6 },
+    miniFab: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#fff', alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 6, shadowOffset: { width: 0, height: 3 }, elevation: 6 },
+    miniFabLabel: { backgroundColor: 'rgba(32,33,36,0.9)', borderRadius: 6, paddingHorizontal: 9, paddingVertical: 5 },
+    miniFabLabelTxt: { color: '#fff', fontSize: 13, fontWeight: '500' },
+    hiddenInput: { position: 'absolute', left: -1000, top: 0, width: 10, height: 10, opacity: 0 },
+    keyRow: { position: 'absolute', left: 0, right: 0, flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(32,33,36,0.97)', paddingVertical: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#3C4043' },
+    keyRowInner: { gap: 6, paddingRight: 6, alignItems: 'center' },
+    keyChip: { minWidth: 44, height: 36, paddingHorizontal: 10, borderRadius: 6, backgroundColor: '#3C4043', alignItems: 'center', justifyContent: 'center' },
+    keyChipOn: { backgroundColor: ACCENT },
+    keyChipTxt: { color: '#E8EAED', fontSize: 14, fontWeight: '600' },
+    keyHide: { width: 44, height: 36, borderRadius: 6, alignItems: 'center', justifyContent: 'center', marginLeft: 4 },
 
-    ring: { position: 'absolute', width: 40, height: 40, borderRadius: 20, borderWidth: 3, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.18)' },
-    ringSmall: { width: 22, height: 22, borderRadius: 11, borderWidth: 2 },
-    ringTxt: { fontSize: 18, fontWeight: '900', marginTop: -1 },
-    ghost: { position: 'absolute', width: 14, height: 14, borderRadius: 7, backgroundColor: '#0A84FF', borderWidth: 2, borderColor: '#fff' },
-    modeBadge: { position: 'absolute', top: 10, left: 10, backgroundColor: '#0A84FF', borderRadius: 999, paddingHorizontal: 10, paddingVertical: 4 },
-    modeBadgeTxt: { color: '#fff', fontSize: 10, fontWeight: '800', letterSpacing: 0.5 },
-    resetZoom: { position: 'absolute', right: 12, bottom: 12, backgroundColor: 'rgba(0,0,0,0.65)', borderRadius: 999, paddingHorizontal: 12, paddingVertical: 7 },
-    resetZoomTxt: { color: '#fff', fontSize: 12, fontWeight: '700' },
-    toast: { position: 'absolute', left: 14, right: 14, top: 10, alignSelf: 'center', backgroundColor: 'rgba(40,40,44,0.95)', borderRadius: 12, paddingHorizontal: 14, paddingVertical: 10 },
-    screenRow: { paddingVertical: 14, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: t.sep },
-    screenRowTxt: { color: t.label, fontSize: 16, fontWeight: '500' },
-    toastOk: { backgroundColor: 'rgba(28,120,56,0.94)' },
-    toastBad: { backgroundColor: 'rgba(170,40,32,0.95)' },
-    toastTxt: { color: '#fff', fontSize: 13, fontWeight: '600', textAlign: 'center' },
+    // ---- drawer ----
+    drawerBackdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.35)' },
+    drawer: { position: 'absolute', right: 0, top: 0, bottom: 0, backgroundColor: surface, shadowColor: '#000', shadowOpacity: 0.4, shadowRadius: 16, shadowOffset: { width: -4, height: 0 }, elevation: 16 },
+    drawerHead: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, paddingBottom: 10 },
+    drawerTitle: { flex: 1, fontSize: 18, fontWeight: '500', color: t.label },
+    drawerClose: { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', backgroundColor: t.fill },
+    statusCard: { flexDirection: 'row', alignItems: 'center', gap: 12, marginHorizontal: 14, padding: 12, borderRadius: 12, backgroundColor: t.dark ? '#2A2B2E' : '#F1F3F4' },
+    statusName: { fontSize: 15, fontWeight: '600', color: t.label },
+    disconnectBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginHorizontal: 14, marginTop: 10, paddingVertical: 10, borderRadius: 8, borderWidth: 1, borderColor: t.dark ? '#5F6368' : '#DADCE0' },
+    disconnectTxt: { color: '#D93025', fontSize: 15, fontWeight: '600' },
+    section: { marginTop: 14, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: t.dark ? '#3C4043' : '#E8EAED' },
+    sectionHeadRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, paddingTop: 14, paddingBottom: 6 },
+    sectionTitle: { flex: 1, fontSize: 13, fontWeight: '700', color: ACCENT, letterSpacing: 0.3, textTransform: 'uppercase' },
+    sectionBody: { paddingHorizontal: 18, gap: 6 },
+    radioRow: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 8 },
+    radio: { width: 20, height: 20, borderRadius: 10, borderWidth: 2, borderColor: t.label3, alignItems: 'center', justifyContent: 'center' },
+    radioOn: { borderColor: ACCENT },
+    radioDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: ACCENT },
+    rowLabel: { fontSize: 15, color: t.label },
+    rowHint: { fontSize: 12, color: t.label3, lineHeight: 16, marginTop: 1 },
+    miniHead: { fontSize: 12, fontWeight: '600', color: t.label2, marginTop: 8 },
+    optRow: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 9 },
+    optIcon: { width: 30, alignItems: 'center' },
+    segWrap: { flexDirection: 'row', backgroundColor: t.fill, borderRadius: 8, padding: 3, gap: 3 },
+    segBtn: { flex: 1, flexDirection: 'row', gap: 6, alignItems: 'center', justifyContent: 'center', paddingVertical: 8, borderRadius: 6 },
+    segOn: { backgroundColor: ACCENT },
+    segTxt: { fontSize: 13, fontWeight: '600', color: t.label },
+    chipGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginTop: 4 },
+    chip: { paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, borderWidth: 1, borderColor: t.dark ? '#5F6368' : '#DADCE0' },
+    chipAccent: { backgroundColor: ACCENT, borderColor: ACCENT },
+    chipTxt: { fontSize: 13, fontWeight: '500', color: t.label },
+    urlRow: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: t.fill, borderRadius: 8, paddingHorizontal: 10 },
+    urlInput: { flex: 1, color: t.label, fontSize: 14, paddingVertical: 10 },
 
-    emptyTitle: { color: '#e6e6e6', fontSize: 17, fontWeight: '700', marginTop: 6, textAlign: 'center' },
-    emptyHint: { color: '#8a8a8a', fontSize: 12, textAlign: 'center', lineHeight: 17, maxWidth: 280 },
-    emptyCode: { color: '#8aa0ff', fontSize: 13, fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace', marginTop: 2 },
-    emptyErr: { color: '#ff6b60', fontSize: 12, textAlign: 'center', lineHeight: 17, maxWidth: 300 },
-    emptyMeta: { color: '#6a6a6a', fontSize: 11, marginTop: 10 },
-    emptyWarn: { color: '#e0b45a', fontSize: 12, textAlign: 'center', lineHeight: 17, maxWidth: 300, marginTop: 12 },
-    bigBtn: { backgroundColor: t.blue, borderRadius: 12, paddingHorizontal: 34, paddingVertical: 13, marginTop: 14 },
-    bigBtnTxt: { color: '#fff', fontSize: 16, fontWeight: '700' },
-
-    menuBackdrop: { flex: 1 },
-    menuCard: { position: 'absolute', right: 12, minWidth: 210, backgroundColor: t.card, borderRadius: 14, overflow: 'hidden', borderWidth: StyleSheet.hairlineWidth, borderColor: t.sep, shadowColor: '#000', shadowOpacity: 0.25, shadowRadius: 18, shadowOffset: { width: 0, height: 8 }, elevation: 12 },
-    menuItem: { paddingVertical: 13, paddingHorizontal: 18 },
-    menuSep: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: t.sep },
-    menuTxt: { color: t.label, fontSize: 16 },
-
+    // ---- sheets ----
     kbWrap: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(0,0,0,0.35)' },
-    sheet: { backgroundColor: t.card, borderTopLeftRadius: 18, borderTopRightRadius: 18, padding: 16, gap: 12 },
+    sheet: { backgroundColor: surface, borderTopLeftRadius: 18, borderTopRightRadius: 18, padding: 16, gap: 12 },
     sheetHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-    sheetTitle: { fontSize: 17, fontWeight: '700', color: t.label },
-    sheetDone: { color: t.blue, fontSize: 16, fontWeight: '600' },
+    sheetTitle: { fontSize: 17, fontWeight: '600', color: t.label },
+    sheetDone: { color: ACCENT, fontSize: 16, fontWeight: '600' },
     kbInput: { backgroundColor: t.fill, borderRadius: 10, padding: 12, color: t.label, fontSize: 16, minHeight: 48 },
     kbBtns: { flexDirection: 'row', gap: 10 },
     kbBtn: { flex: 1, borderRadius: 10, paddingVertical: 12, alignItems: 'center' },
     kbGhost: { backgroundColor: t.fill },
     kbGhostTxt: { color: t.label, fontSize: 15, fontWeight: '600' },
-    kbBlue: { backgroundColor: t.blue, flex: 1.4 },
-    kbBlueTxt: { color: t.onBlue, fontSize: 15, fontWeight: '700' },
-
+    kbBlue: { backgroundColor: ACCENT, flex: 1.4 },
+    kbBlueTxt: { color: '#fff', fontSize: 15, fontWeight: '700' },
     keysBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.4)', justifyContent: 'center', padding: 20 },
-    keysCard: { backgroundColor: t.card, borderRadius: 18, padding: 16, gap: 12 },
+    keysCard: { backgroundColor: surface, borderRadius: 16, padding: 16, gap: 12, maxWidth: 560, width: '100%', alignSelf: 'center' },
     keyGroupLabel: { color: t.label2, fontSize: 12, fontWeight: '600', marginBottom: 7 },
     keyGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-    keyBtn: { backgroundColor: t.fill, borderRadius: 10, paddingHorizontal: 14, paddingVertical: 11 },
+    keyBtn: { backgroundColor: t.fill, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 11 },
     keyTxt: { color: t.label, fontSize: 14, fontWeight: '600' },
-
     fieldLabel: { color: t.label2, fontSize: 12 },
     fieldInput: { backgroundColor: t.fill, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 9, color: t.label, fontSize: 14 },
     fieldHint: { color: t.label3, fontSize: 11, lineHeight: 16 },
     roomRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 8 },
-    genBtn: { backgroundColor: t.blue, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 10 },
+    genBtn: { backgroundColor: ACCENT, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 10 },
     genTxt: { color: '#fff', fontWeight: '600' },
     envBtns: { flexDirection: 'row', gap: 8 },
     envBtn: { flex: 1, backgroundColor: t.fill, borderRadius: 8, paddingVertical: 10, alignItems: 'center' },
-    envBtnOn: { backgroundColor: t.blue },
+    envBtnOn: { backgroundColor: ACCENT },
     envTxt: { color: t.label2, fontSize: 13, fontWeight: '600' },
     envTxtOn: { color: '#fff' },
-
     authSafe: { flex: 1, backgroundColor: t.bg },
     authHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 14, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: t.sep },
   });
-  st.red = t.red; st.blue = t.blue; // expose colours to MenuItem
+  st.iconColor = t.label2;
   return st;
 };

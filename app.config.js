@@ -29,6 +29,9 @@ module.exports = ({ config }) => ({
       cloudkitTokenProd: process.env.RC_CLOUDKIT_TOKEN || '',       // GitHub secret = production token
       cloudkitTokenDev: process.env.RC_CLOUDKIT_TOKEN_DEV || '',
       password: process.env.RC_PASSWORD || '',
+      // PIN that opens the iCloud Remote (device list → PIN → session). Only its salted SHA-256 is baked in, from the
+      // RC_PIN env var / GitHub secret; empty when unset (then the app asks you to set a PIN on the device).
+      pinHash: process.env.RC_PIN ? require('crypto').createHash('sha256').update('slipstream-remote-pin:' + process.env.RC_PIN.trim()).digest('hex') : '',
     },
   },
 });
