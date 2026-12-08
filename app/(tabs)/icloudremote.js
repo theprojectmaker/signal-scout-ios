@@ -185,7 +185,26 @@ export default function ICloudRemoteScreen() {
     const id = setInterval(refreshHosts, 12000);
     return () => clearInterval(id);
   }, [inSession, refreshHosts]);
-  const pcHb = hosts[r.cfg.room];
+  // During a session: read the PC bridge's heartbeat every 5s for the status panel ("which link is down?").
+  const [sessHb, setSessHb] = useState(null);
+  const hbOkAtRef = useRef(0);
+  const [hbErr, setHbErr] = useState('');
+  useEffect(() => {
+    if (!inSession) return undefined;
+    let stop = false;
+    hbOkAtRef.current = 0; setHbErr('');
+    const tick = async () => {
+      try {
+        const h = await lookupHosts(r.cfg, [r.cfg.room]);
+        if (stop) return;
+        hbOkAtRef.current = Date.now(); setHbErr(''); setSessHb(h[r.cfg.room] || null);
+      } catch (e) { if (!stop) setHbErr(shortErr(e && e.message ? e.message : e)); }
+    };
+    tick();
+    const id = setInterval(tick, 5000);
+    return () => { stop = true; clearInterval(id); };
+  }, [inSession, r.cfg]);
+  const pcHb = (inSession && sessHb) || hosts[r.cfg.room];
   const pcOnline = !!pcHb && Date.now() - pcHb.at < ONLINE_MS;
   const pcName = (pcHb && pcHb.host) || 'My PC';
 
@@ -695,6 +714,53 @@ export default function ICloudRemoteScreen() {
   const liveDot = errish ? t.red : (hasPicture && !stale) ? '#30D158' : r.connected ? '#FF9F0A' : '#8E8E93';
   const deviceName = device === 'web' ? 'Web browser' : pcName;
 
+  // ---------- status panel: every link between this iPad and the PC, one line each ----------
+  const ackAtRef = useRef(0); const ackSeenRef = useRef(0);
+  const curAck = r.frame && r.frame.ack > 0 ? r.frame.ack : 0;
+  if (curAck && curAck !== ackSeenRef.current) { ackSeenRef.current = curAck; ackAtRef.current = Date.now(); }
+  const GREEN = '#30D158', AMBER = '#FF9F0A', RED = '#FF453B', GREY = '#8E8E93';
+  const secs = (ms) => { const n = Math.max(0, Math.round(ms / 1000)); return n < 90 ? `${n}s` : n < 5400 ? `${Math.round(n / 60)} min` : `${Math.round(n / 3600)} h`; };
+  const health = (() => {
+    const now = Date.now(), rows = [];
+    const cloudOk = hbOkAtRef.current && now - hbOkAtRef.current < 13000;
+    rows.push(!hbOkAtRef.current && !hbErr
+      ? { k: 'cloud', c: AMBER, label: 'iCloud from this iPad', text: 'Checking…' }
+      : cloudOk ? { k: 'cloud', c: GREEN, label: 'iCloud from this iPad', text: 'Connected' }
+      : { k: 'cloud', c: RED, label: 'iCloud from this iPad', text: hbErr ? `Not reachable · ${hbErr}` : 'Not answering' });
+    const hb = sessHb, hbAge = hb ? now - hb.at : Infinity;
+    const pcUp = !!hb && hbAge < 50000;
+    rows.push(!cloudOk && !hb ? { k: 'pc', c: GREY, label: 'PC bridge', text: 'Unknown until iCloud answers' }
+      : pcUp ? { k: 'pc', c: GREEN, label: 'PC bridge', text: `Online · checked in ${secs(hbAge)} ago` }
+      : hb ? { k: 'pc', c: RED, label: 'PC bridge', text: `Not checking in · last seen ${secs(hbAge)} ago. The PC is off, asleep or has no internet.` }
+      : { k: 'pc', c: RED, label: 'PC bridge', text: 'Never seen. Is icloud-agent running on the PC?' });
+    if (device === 'pc') {
+      const capOk = pcUp && hb.agent && (hb.cap == null || hb.cap < 0 || hb.cap < 20);
+      rows.push(!pcUp ? { k: 'cap', c: GREY, label: 'Screen capture on the PC', text: 'Unknown while the PC is unreachable' }
+        : capOk ? { k: 'cap', c: GREEN, label: 'Screen capture on the PC', text: hb.mode ? `Running · ${hb.mode} mode${hb.monitors > 1 && hb.view != null ? ` · screen ${hb.view}` : ''}` : 'Running' }
+        : { k: 'cap', c: RED, label: 'Screen capture on the PC', text: 'Not running. Start the Remote Control agent on the PC.' });
+    }
+    rows.push({ k: 'pic', c: liveDot === t.red ? RED : liveDot, label: 'Picture', text: sub });
+    const waiting = marksRef.current.find((m) => m.state === 'sent' && now - (m.tSent || m.t0) > 2500);
+    rows.push(waiting ? { k: 'cmd', c: AMBER, label: 'Your clicks and keys', text: `Waiting for the PC to confirm · ${secs(now - (waiting.tSent || waiting.t0))}` }
+      : ackAtRef.current ? { k: 'cmd', c: GREEN, label: 'Your clicks and keys', text: `PC confirmed ${secs(now - ackAtRef.current)} ago` }
+      : { k: 'cmd', c: GREY, label: 'Your clicks and keys', text: 'Nothing confirmed yet' });
+    return rows;
+  })();
+  const firstBad = health.find((h) => h.c === RED);
+  const renderHealth = (onDark) => (
+    <View style={s.healthList}>
+      {health.map((h) => (
+        <View key={h.k} style={s.healthRow}>
+          <View style={[s.healthDot, { backgroundColor: h.c }]} />
+          <View style={s.flex}>
+            <Text style={[s.healthLabel, onDark && { color: '#E8EAED' }]}>{h.label}</Text>
+            <Text style={[s.healthText, onDark && { color: '#BDC1C6' }]}>{h.text}</Text>
+          </View>
+        </View>
+      ))}
+    </View>
+  );
+
   const endSession = useCallback(() => {
     closeKeyboard(); setDrawerOpen(false); setFabOpen(false); applyZP(1, 0, 0); setCursor(null);
     setPhase('list');
@@ -902,7 +968,7 @@ export default function ICloudRemoteScreen() {
         <View style={s.connectOverlay} pointerEvents="box-none">
           <View style={s.connectCard}>
             {!errish && !(cachedOnly && !r.connected) ? <ActivityIndicator color="#fff" /> : <Ico name="info" size={26} color={errish ? '#FF6B60' : '#fff'} />}
-            <Text style={s.connectTitle}>{errish ? 'Can’t reach iCloud' : usingVideo ? 'Starting video…' : `Connecting to ${deviceName}…`}</Text>
+            <Text style={s.connectTitle}>{firstBad && firstBad.k === 'pc' ? 'The PC isn’t answering' : firstBad && firstBad.k === 'cap' ? 'The PC’s screen capture is off' : errish || (firstBad && firstBad.k === 'cloud') ? 'Can’t reach iCloud' : usingVideo ? 'Starting video…' : `Connecting to ${deviceName}…`}</Text>
             <Text style={s.connectHint}>
               {errish ? shortErr(r.status)
                 : needsSetup ? 'Setup isn’t finished — open Session options → Settings.'
@@ -911,6 +977,7 @@ export default function ICloudRemoteScreen() {
                 : usingVideo ? 'Decoding the H.264 stream. The first picture takes a moment.'
                 : 'This usually takes a couple of seconds. If it doesn’t, check the PC is on.'}
             </Text>
+            {renderHealth(true)}
             {!r.native ? <Text style={s.connectWarn}>This copy signs in through Apple’s web login, which expires every few minutes. Install the newest TestFlight build for the reliable path.</Text> : null}
             <View style={s.connectBtns}>
               <Pressable onPress={endSession} style={s.connectBtnGhost}><Text style={s.connectBtnGhostTxt}>Cancel</Text></Pressable>
@@ -1009,9 +1076,18 @@ export default function ICloudRemoteScreen() {
               <View style={s.devStatusRow}><View style={[s.devDot, { backgroundColor: liveDot }]} /><Text style={s.devStatus} numberOfLines={1}>{sub}</Text></View>
             </View>
           </View>
-          <Pressable onPress={endSession} style={({ pressed }) => [s.disconnectBtn, pressed && { opacity: 0.7 }]}>
-            <Ico name="power" size={17} color="#D93025" /><Text style={s.disconnectTxt}>Disconnect</Text>
-          </Pressable>
+          <View style={s.healthCard}>
+            <Text style={s.healthHead}>Connection status</Text>
+            {renderHealth(false)}
+          </View>
+          <View style={s.sessBtnRow}>
+            <Pressable onPress={() => { r.connected ? r.reconnect() : r.connect(); showToast('Reconnecting…', 'wait'); }} style={({ pressed }) => [s.disconnectBtn, s.sessBtnHalf, pressed && { opacity: 0.7 }]}>
+              <Ico name="refresh" size={17} color={ACCENT} /><Text style={[s.disconnectTxt, { color: ACCENT }]}>Reconnect</Text>
+            </Pressable>
+            <Pressable onPress={endSession} style={({ pressed }) => [s.disconnectBtn, s.sessBtnHalf, pressed && { opacity: 0.7 }]}>
+              <Ico name="power" size={17} color="#D93025" /><Text style={s.disconnectTxt}>Disconnect</Text>
+            </Pressable>
+          </View>
 
           {device === 'pc' ? (
             <Section s={s} t={t} title="Session options" open={secOpen.display} onToggle={() => toggleSec('display')}>
@@ -1395,7 +1471,7 @@ const styles = (t) => {
     ring: { position: 'absolute', width: 32, height: 32, borderRadius: 16, borderWidth: 2, opacity: 0.9 },
     ringSmall: { width: 18, height: 18, borderRadius: 9, borderWidth: 2 },
     connectOverlay: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', padding: 24 },
-    connectCard: { alignItems: 'center', gap: 8, maxWidth: 320, paddingHorizontal: 24, paddingVertical: 22, borderRadius: 20, backgroundColor: 'rgba(32,33,36,0.94)' },
+    connectCard: { alignItems: 'center', gap: 8, width: 330, maxWidth: '100%', paddingHorizontal: 22, paddingVertical: 20, borderRadius: 20, backgroundColor: 'rgba(32,33,36,0.94)' },
     rePill: { position: 'absolute', alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: 'rgba(32,33,36,0.9)', borderRadius: 999, paddingLeft: 10, paddingRight: 14, paddingVertical: 7 },
     rePillTxt: { color: '#fff', fontSize: 13, fontWeight: '500' },
     connectTitle: { color: '#fff', fontSize: 17, fontWeight: '500', textAlign: 'center', marginTop: 4 },
@@ -1444,6 +1520,15 @@ const styles = (t) => {
     statusName: { fontSize: 15, fontWeight: '600', color: t.label },
     disconnectBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginHorizontal: 14, marginTop: 10, paddingVertical: 10, borderRadius: 8, borderWidth: 1, borderColor: t.dark ? '#5F6368' : '#DADCE0' },
     disconnectTxt: { color: '#D93025', fontSize: 15, fontWeight: '600' },
+    sessBtnRow: { flexDirection: 'row', gap: 8, marginHorizontal: 14 },
+    sessBtnHalf: { flex: 1, marginHorizontal: 0 },
+    healthCard: { marginHorizontal: 14, marginTop: 10, padding: 12, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, borderColor: t.dark ? '#3C4043' : '#DADCE0' },
+    healthHead: { fontSize: 13, fontWeight: '600', color: t.label2, marginBottom: 8 },
+    healthList: { gap: 9, alignSelf: 'stretch' },
+    healthRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10 },
+    healthDot: { width: 9, height: 9, borderRadius: 5, marginTop: 4 },
+    healthLabel: { fontSize: 13, fontWeight: '600', color: t.label },
+    healthText: { fontSize: 12, color: t.label2, lineHeight: 16, marginTop: 1 },
     section: { marginTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: t.dark ? '#3C4043' : '#E8EAED' },
     sectionHeadRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, paddingVertical: 14 },
     sectionTitle: { flex: 1, fontSize: 15, fontWeight: '600', color: t.label },

@@ -101,12 +101,12 @@ async function backendRingFrames(cfg) {
 async function backendLookup(cfg, names) {
   if (hasNativeCK) {
     const recs = await nativeGet(names);
-    return (recs || []).map((r) => ({ name: r.recordName, ts: Number(r.ts) || 0, seq: Number(r.seq) || 0, w: Number(r.w) || 0, h: Number(r.h) || 0, jpeg: r.jpeg }));
+    return (recs || []).map((r) => ({ name: r.recordName, ts: Number(r.ts) || 0, seq: Number(r.seq) || 0, w: Number(r.w) || 0, h: Number(r.h) || 0, jpeg: r.jpeg, mod: Number(r._modified) || 0 }));
   }
   const resp = await ckPost(cfg, 'lookup', { records: names.map((n) => ({ recordName: n })) });
   return (resp.records || []).filter((rec) => rec && rec.fields).map((rec) => {
     const v = (k) => (rec.fields[k] ? rec.fields[k].value : undefined);
-    return { name: rec.recordName, ts: Number(v('ts')) || 0, seq: Number(v('seq')) || 0, w: Number(v('w')) || 0, h: Number(v('h')) || 0, jpeg: v('jpeg') };
+    return { name: rec.recordName, ts: Number(v('ts')) || 0, seq: Number(v('seq')) || 0, w: Number(v('w')) || 0, h: Number(v('h')) || 0, jpeg: v('jpeg'), mod: (rec.modified && Number(rec.modified.timestamp)) || 0 };
   });
 }
 async function backendWriteCmd(cfg, plain) {
@@ -127,7 +127,11 @@ export async function lookupHosts(cfg, rooms) {
   for (const rec of recs || []) {
     const room = String(rec.name || '').replace(/^hb-/, '');
     let info = {}; try { info = JSON.parse(rec.jpeg || '{}'); } catch (e) { info = {}; }
-    out[room] = { at: rec.ts || info.at || 0, host: info.host || '', agent: info.agent !== false, monitors: info.monitors || 1 };
+    // `at` = Apple's own time of the last write when we have it (the PC's clock has been ~19s off), else the PC's.
+    out[room] = {
+      at: rec.mod || rec.ts || info.at || 0, host: info.host || '', agent: info.agent !== false, monitors: info.monitors || 1,
+      v: info.v || 0, mode: info.mode || '', viewer: !!info.viewer, up: info.up, cap: info.cap, cmd: info.cmd, view: info.view,
+    };
   }
   return out;
 }
