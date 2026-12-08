@@ -174,6 +174,12 @@ export default function ICloudRemoteScreen() {
     finally { setListBusy(false); }
   }, [r.cfg]);
   useEffect(() => {
+    if (inSession || !r.loaded || !r.signedIn) return undefined;
+    const id = setTimeout(() => { r.sendCmd('shot'); }, 400);   // wakes the PC bridge (it checks every 2s when idle, every ~0.1s once woken)
+    return () => clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inSession, r.loaded, r.signedIn]);
+  useEffect(() => {
     if (inSession) return undefined;
     refreshHosts();
     const id = setInterval(refreshHosts, 12000);
@@ -253,7 +259,7 @@ export default function ICloudRemoteScreen() {
   const [barFocused, setBarFocused] = useState(false);
   useEffect(() => { AsyncStorage.getItem('rc_typebar_v1').then((v) => { if (v === 'off') setTypeBarOn(false); }).catch(() => {}); }, []);
   const changeTypeBar = useCallback((on) => { setTypeBarOn(on); AsyncStorage.setItem('rc_typebar_v1', on ? 'on' : 'off').catch(() => {}); }, []);
-  const [secOpen, setSecOpen] = useState({ display: true, input: true, displays: false, keys: false, web: true, more: false });
+  const [secOpen, setSecOpen] = useState({ display: true, input: false, displays: false, keys: false, web: true, more: false });
   const toggleSec = (k) => setSecOpen((o) => ({ ...o, [k]: !o[k] }));
   const [kbOpen, setKbOpen] = useState(false);       // "Type text" sheet
   const [keysOpen, setKeysOpen] = useState(false);
@@ -665,6 +671,7 @@ export default function ICloudRemoteScreen() {
     ? (turboLive && r.turboInfo.aliveAt ? Math.max(0, Math.round((Date.now() - r.turboInfo.aliveAt) / 1000)) : null)
     : (r.frame && !cachedOnly ? Math.max(0, Math.round((Date.now() - (r.frame.rxAt || r.frame.ts)) / 1000)) : null);
   const stale = frameAgeS != null && frameAgeS > 40;
+  const reconnecting = r.connected && (r.stalled || (!isTurbo && !usingVideo && r.frame && !cachedOnly && frameAgeS > 8));
   const videoLive = usingVideo && r.connected && vidPlaying;
   useEffect(() => { if (!usingVideo) setVidPlaying(false); }, [usingVideo]);
   const restartSuper = useCallback(() => {
@@ -680,6 +687,7 @@ export default function ICloudRemoteScreen() {
   const sub = usingVideo
     ? (!r.connected ? 'Not connected' : videoLive ? (stale ? `No picture for ${frameAgeS}s` : `Live · video · ${activeVideoInfo.kbs} KB/s`) : (errish ? 'Can’t reach iCloud' : 'Starting video…'))
     : cachedOnly ? (r.connected ? 'Reconnecting…' : 'Paused')
+    : reconnecting ? 'Reconnecting…'
     : (isTurbo && turboLive) ? (stale ? `No picture for ${frameAgeS}s` : `Live · ${r.turboInfo.fps} fps · ${r.turboInfo.kbs} KB/s`)
     : r.frame ? (stale ? `Frozen ${frameAgeS}s` : (frameAgeS <= 2 ? (fps >= 2 ? `Live · ${fps} fps` : 'Live') : `Live · ${frameAgeS}s`))
     : r.connected ? (errish ? 'Can’t reach iCloud' : 'Waiting for the PC…') : 'Not connected';
@@ -901,12 +909,12 @@ export default function ICloudRemoteScreen() {
                 : mode === 'web' ? 'Waiting for the web browser on the PC (browser-agent.js).'
                 : isSuper ? 'Trying for 1080p/15fps on its own channel. The first picture takes a moment.'
                 : usingVideo ? 'Decoding the H.264 stream. The first picture takes a moment.'
-                : 'Waiting for the PC bridge (icloud-agent.js). If this takes long, check the PC is on.'}
+                : 'This usually takes a couple of seconds. If it doesn’t, check the PC is on.'}
             </Text>
             {!r.native ? <Text style={s.connectWarn}>This copy signs in through Apple’s web login, which expires every few minutes. Install the newest TestFlight build for the reliable path.</Text> : null}
             <View style={s.connectBtns}>
               <Pressable onPress={endSession} style={s.connectBtnGhost}><Text style={s.connectBtnGhostTxt}>Cancel</Text></Pressable>
-              {!r.connected ? <Pressable onPress={r.connect} style={s.connectBtn}><Text style={s.connectBtnTxt}>Retry</Text></Pressable> : null}
+              <Pressable onPress={() => (r.connected ? r.reconnect() : r.connect())} style={s.connectBtn}><Text style={s.connectBtnTxt}>Retry</Text></Pressable>
               <Pressable onPress={() => setDrawerOpen(true)} style={s.connectBtnGhost}><Text style={s.connectBtnGhostTxt}>Options</Text></Pressable>
             </View>
           </View>
@@ -918,6 +926,12 @@ export default function ICloudRemoteScreen() {
         <View pointerEvents="none" style={[s.toast, { top: insets.top + 10 }, toast.tone === 'bad' && s.toastBad, toast.tone === 'ok' && s.toastOk]}>
           <Text style={s.toastTxt} numberOfLines={2}>{toast.text}</Text>
         </View>
+      ) : null}
+      {reconnecting && !showOverlay && !toast ? (
+        <Pressable style={[s.rePill, { top: insets.top + 10 }]} onPress={() => r.reconnect()}>
+          <ActivityIndicator size="small" color="#fff" />
+          <Text style={s.rePillTxt}>Reconnecting…</Text>
+        </Pressable>
       ) : null}
       {zoom > 1.01 ? (
         <Pressable style={[s.zoomChip, { top: insets.top + 10 }]} onPress={() => applyZP(1, 0, 0)}>
@@ -936,7 +950,7 @@ export default function ICloudRemoteScreen() {
 
       {/* ---------- floating action button ---------- */}
       {fabShown && !kbActive && !drawerOpen ? (
-        <Animated.View style={[s.fabWrap, { bottom: typeBarOn ? (barFocused && kbHeight > 0 && Platform.OS === 'ios' ? kbHeight : insets.bottom) + 74 : insets.bottom + 18, right: insets.right + 18, opacity: fabOpen ? 1 : chromeOpacity }]} pointerEvents="box-none">
+        <Animated.View style={[s.fabWrap, { bottom: typeBarOn ? (barFocused && kbHeight > 0 && Platform.OS === 'ios' ? kbHeight : insets.bottom) + 62 : insets.bottom + 18, right: insets.right + 18, opacity: fabOpen ? 1 : chromeOpacity }]} pointerEvents="box-none">
           {fabOpen ? (
             <>
               <MiniFab s={s} icon="settings" label="Session options" onPress={() => { setFabOpen(false); setDrawerOpen(true); }} />
@@ -1378,10 +1392,12 @@ const styles = (t) => {
     sessRoot: { flex: 1, backgroundColor: '#000' },
     screenWrap: { flex: 1, backgroundColor: '#000', alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
     frame: { width: '100%', height: '100%' },
-    ring: { position: 'absolute', width: 32, height: 32, borderRadius: 16, borderWidth: 2.5 },
+    ring: { position: 'absolute', width: 32, height: 32, borderRadius: 16, borderWidth: 2, opacity: 0.9 },
     ringSmall: { width: 18, height: 18, borderRadius: 9, borderWidth: 2 },
     connectOverlay: { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', padding: 24 },
-    connectCard: { alignItems: 'center', gap: 8, maxWidth: 340, padding: 22, borderRadius: 16, backgroundColor: 'rgba(32,33,36,0.92)' },
+    connectCard: { alignItems: 'center', gap: 8, maxWidth: 320, paddingHorizontal: 24, paddingVertical: 22, borderRadius: 20, backgroundColor: 'rgba(32,33,36,0.94)' },
+    rePill: { position: 'absolute', alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: 'rgba(32,33,36,0.9)', borderRadius: 999, paddingLeft: 10, paddingRight: 14, paddingVertical: 7 },
+    rePillTxt: { color: '#fff', fontSize: 13, fontWeight: '500' },
     connectTitle: { color: '#fff', fontSize: 17, fontWeight: '500', textAlign: 'center', marginTop: 4 },
     connectHint: { color: '#BDC1C6', fontSize: 13, textAlign: 'center', lineHeight: 18 },
     connectWarn: { color: '#FDD663', fontSize: 12, textAlign: 'center', lineHeight: 17 },
@@ -1399,17 +1415,17 @@ const styles = (t) => {
     edgeTabWrap: { position: 'absolute', right: 0 },
     edgeTab: { width: 22, height: 56, borderTopLeftRadius: 10, borderBottomLeftRadius: 10, backgroundColor: ACCENT, alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 4, elevation: 4 },
     fabWrap: { position: 'absolute', alignItems: 'flex-end', gap: 14 },
-    fab: { width: 56, height: 56, borderRadius: 28, backgroundColor: ACCENT, alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 8, shadowOffset: { width: 0, height: 4 }, elevation: 8 },
+    fab: { width: 52, height: 52, borderRadius: 26, backgroundColor: ACCENT, alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOpacity: 0.35, shadowRadius: 8, shadowOffset: { width: 0, height: 4 }, elevation: 8 },
     miniFabRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginRight: 6 },
     miniFab: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#fff', alignItems: 'center', justifyContent: 'center', shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 6, shadowOffset: { width: 0, height: 3 }, elevation: 6 },
     miniFabLabel: { backgroundColor: 'rgba(32,33,36,0.9)', borderRadius: 6, paddingHorizontal: 9, paddingVertical: 5 },
     miniFabLabelTxt: { color: '#fff', fontSize: 13, fontWeight: '500' },
-    typeBar: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingTop: 8, backgroundColor: '#202124', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#3C4043' },
-    typeIconBtn: { width: 42, height: 40, borderRadius: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: '#3C4043' },
-    typeInput: { flex: 1, minWidth: 0, height: 40, color: '#fff', fontSize: 16, paddingHorizontal: 12, borderRadius: 8, backgroundColor: '#303134', borderWidth: 1, borderColor: '#5F6368' },
-    typeSendBtn: { height: 40, paddingHorizontal: 14, borderRadius: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: '#3C4043' },
-    typeSendTxt: { color: '#E8EAED', fontSize: 15, fontWeight: '600' },
-    typeEnterBtn: { width: 48, height: 40, borderRadius: 8, alignItems: 'center', justifyContent: 'center', backgroundColor: ACCENT },
+    typeBar: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 6, backgroundColor: '#17181A' },
+    typeIconBtn: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center' },
+    typeInput: { flex: 1, minWidth: 0, height: 38, color: '#fff', fontSize: 16, paddingHorizontal: 16, borderRadius: 19, backgroundColor: '#2D2E31' },
+    typeSendBtn: { height: 38, paddingHorizontal: 12, borderRadius: 19, alignItems: 'center', justifyContent: 'center' },
+    typeSendTxt: { color: '#8AB4F8', fontSize: 15, fontWeight: '600' },
+    typeEnterBtn: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center', backgroundColor: ACCENT },
     hiddenInput: { position: 'absolute', left: -1000, top: 0, width: 10, height: 10, opacity: 0 },
     keyRow: { position: 'absolute', left: 0, right: 0, flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(32,33,36,0.97)', paddingVertical: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#3C4043' },
     keyRowInner: { gap: 6, paddingRight: 6, alignItems: 'center' },
@@ -1428,10 +1444,10 @@ const styles = (t) => {
     statusName: { fontSize: 15, fontWeight: '600', color: t.label },
     disconnectBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, marginHorizontal: 14, marginTop: 10, paddingVertical: 10, borderRadius: 8, borderWidth: 1, borderColor: t.dark ? '#5F6368' : '#DADCE0' },
     disconnectTxt: { color: '#D93025', fontSize: 15, fontWeight: '600' },
-    section: { marginTop: 14, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: t.dark ? '#3C4043' : '#E8EAED' },
-    sectionHeadRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, paddingTop: 14, paddingBottom: 6 },
-    sectionTitle: { flex: 1, fontSize: 13, fontWeight: '700', color: ACCENT, letterSpacing: 0.3, textTransform: 'uppercase' },
-    sectionBody: { paddingHorizontal: 18, gap: 6 },
+    section: { marginTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: t.dark ? '#3C4043' : '#E8EAED' },
+    sectionHeadRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, paddingVertical: 14 },
+    sectionTitle: { flex: 1, fontSize: 15, fontWeight: '600', color: t.label },
+    sectionBody: { paddingHorizontal: 18, paddingBottom: 10, gap: 6 },
     radioRow: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 8 },
     radio: { width: 20, height: 20, borderRadius: 10, borderWidth: 2, borderColor: t.label3, alignItems: 'center', justifyContent: 'center' },
     radioOn: { borderColor: ACCENT },

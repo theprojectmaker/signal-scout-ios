@@ -8,13 +8,21 @@ export const hasNativeCK = !!CloudKitRc
   && typeof CloudKitRc.putRecord === 'function'
   && typeof CloudKitRc.getRecords === 'function';
 
+// A native call that never settles (it happens when iOS suspends the app mid-request) must not hang its caller
+// forever — the read loops await these. Reject after `ms` so the loop just goes round again.
+function withTimeout(p, ms, what) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(what + ' timed out')), ms);
+    Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+  });
+}
 // create-or-overwrite one record with a client-chosen name
 export async function nativePut(recordType, recordName, fields) {
-  return CloudKitRc.putRecord(recordType, recordName, JSON.stringify(fields));
+  return withTimeout(CloudKitRc.putRecord(recordType, recordName, JSON.stringify(fields)), 10000, 'iCloud write');
 }
 // fetch records by name in one request; returns only the ones that exist
 export async function nativeGet(names) {
-  const s = await CloudKitRc.getRecords(names);
+  const s = await withTimeout(CloudKitRc.getRecords(names), 14000, 'iCloud read');
   try { return JSON.parse(s) || []; } catch (e) { return []; }
 }
 
@@ -43,11 +51,11 @@ export const hasContainer2 = !!CloudKitRc
   && typeof CloudKitRc.putRecordTo === 'function';
 
 export async function nativeGetFrom(containerId, names) {
-  const s = await CloudKitRc.getRecordsFrom(containerId, names);
+  const s = await withTimeout(CloudKitRc.getRecordsFrom(containerId, names), 14000, 'iCloud read');
   try { return JSON.parse(s) || []; } catch (e) { return []; }
 }
 export async function nativePutTo(containerId, recordType, recordName, fields) {
-  return CloudKitRc.putRecordTo(containerId, recordType, recordName, JSON.stringify(fields));
+  return withTimeout(CloudKitRc.putRecordTo(containerId, recordType, recordName, JSON.stringify(fields)), 10000, 'iCloud write');
 }
 
 // my own "HQ video" container id, for the parallel 2026-11-30 experiment — reuses the hasContainer2/

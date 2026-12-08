@@ -61,6 +61,7 @@ async function ckPost(cfg, op, body, timeoutMs = 12000) {
 //   commands = a ring of 16 records cmd-<ROOM>-0..15; we overwrite slot (seq % 16) → the PC looks them all up
 // The PC runs a command only if its seq is newer than the last it ran, so a command can never replay.
 const SLOTS = 16;
+const ORDERED = new Set(['click', 'dblclick', 'rightclick', 'down', 'up', 'type', 'key']);
 const slotName = (room, seq) => `cmd-${room}-${seq % SLOTS}`;
 const frameName = (room) => `frame-${room}`;                       // legacy single frame record (back-compat)
 // Frame RING: the PC writes frames round-robin across these slots with several CloudKit writes in
@@ -237,6 +238,12 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   const connectedRef = useRef(false);
   const sendCmdRef = useRef(() => {});
   const lastKeepRef = useRef(0);   // last time we nudged the bridge, for the freshness watchdog
+  const kickRef = useRef(() => {});
+  const lastKickRef = useRef(0);
+  const lastAskRef = useRef(0);    // last time we re-asked the PC for a first picture
+  const connectAtRef = useRef(0);
+  const orderRef = useRef(Promise.resolve());   // clicks/keys/typing are written one after another so they can't overtake each other
+  const [stalled, setStalled] = useState(false);
   const persistFrame = useCallback((fr, force) => {
     lastFrameObjRef.current = fr;
     const now = Date.now();
@@ -252,12 +259,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     }).catch(() => {});
     const sub = AppState.addEventListener('change', (st) => {
       if (st === 'active') {
-        if (connectedRef.current) {
-          const c = cfgRef.current;
-          if (videoRef.current) { if (hasNativeCK || c.webAuthToken) { sendCmdRef.current('video', { text: 'on' }); sendCmdRef.current('vr'); } }   // back from background: fresh keyframe + init
-          else if (turboRef.current) { if (hasNativeCK || c.webAuthToken) { sendCmdRef.current('turbo', { text: 'on' }); sendCmdRef.current('tr'); } }   // repaint from a fresh preview
-          else { pollFrameRef.current(); if (hasNativeCK || c.webAuthToken) sendCmdRef.current('shot'); }
-        }
+        kickRef.current('app reopened', true);   // restart the readers + re-ask the PC (see kick below)
       } else if (lastFrameObjRef.current) {
         persistFrame(lastFrameObjRef.current, true);   // save the last screen right before we're suspended
       }
@@ -369,7 +371,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       for (const w of want) slotWantRef.current[w.k] = slotTsRef.current[w.k];
       turboErrRef.current++;
       if (turboErrRef.current >= 3) fail(e.message || e);
-    } finally { fetchBusyRef.current--; }
+    } finally { fetchBusyRef.current = Math.max(0, fetchBusyRef.current - 1); }
   }, [fail, turboSequence]);
 
   const turboIndexOnce = useCallback(async () => {
@@ -388,7 +390,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       if (r.seq < 0 && -r.seq > ack) ack = -r.seq;                       // delivery receipt rides the index (tiny)
       if (r.ts > slotTsRef.current[k] && r.ts > slotWantRef.current[k]) want.push({ k, ts: r.ts });
     }
-    if (want.length && fetchBusyRef.current < 2) {
+    if (want.length && fetchBusyRef.current < 3) {
       for (const w of want) slotWantRef.current[w.k] = w.ts;
       turboFetch(cfg, want);                                              // not awaited: indexes keep ticking meanwhile
     }
@@ -400,14 +402,16 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   const startTurbo = useCallback(() => {
     const token = ++turboTokenRef.current;
     const alive = () => turboTokenRef.current === token;
-    (async () => {                                                        // index loop
+    const indexLoop = async (delay) => {                                  // index loop (two run, half a round trip apart)
+      if (delay) await new Promise((res) => setTimeout(res, delay));
       while (alive()) {
         const t0 = Date.now();
         try { await turboIndexOnce(); }
         catch (e) { turboErrRef.current++; if (turboErrRef.current >= 3) fail(e.message || e); }
-        await new Promise((res) => setTimeout(res, Math.max(70, 240 - (Date.now() - t0))));
+        await new Promise((res) => setTimeout(res, Math.max(50, 180 - (Date.now() - t0))));
       }
-    })();
+    };
+    indexLoop(0); indexLoop(120);
     const play = () => {                                                  // playout loop
       if (!alive()) return;
       const q = playQRef.current, now = Date.now();
@@ -415,7 +419,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       if (q.length > 14) { let last = -1; for (let i = 0; i < q.length; i++) if (q[i].t === 'b') last = i; if (last > 0) q.splice(0, last); }   // far behind → jump to the newest preview
       while (q.length) {
         const m = q[0];
-        let gap = lastPlayTsRef.current ? Math.min(120, Math.max(0, m.ts - lastPlayTsRef.current)) : 0;   // replay the capture cadence (≤120ms)
+        let gap = lastPlayTsRef.current ? Math.min(90, Math.max(0, m.ts - lastPlayTsRef.current)) : 0;   // replay the capture cadence (≤90ms)
         if (q.length > 12) gap = 0; else if (q.length > 6) gap *= 0.4;                                      // catching up → faster
         if (now - lastPlayAtRef.current < gap) break;
         q.shift();
@@ -520,7 +524,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
             break;
           }
         } catch (e) { pushLog('error', 'video fetch: ' + (e.message || e)); }
-        finally { vidFetchRef.current--; }
+        finally { vidFetchRef.current = Math.max(0, vidFetchRef.current - 1); }
       })();
     }
     setStatus('connected');
@@ -529,7 +533,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   const startVideo = useCallback(() => {
     const token = ++vidTokenRef.current;
     const alive = () => vidTokenRef.current === token;
-    vidStat.current = { segs: 0, bytes: 0, idxMs: [], aliveAt: 0, t0: Date.now() };
+    vidStat.current = { segs: 0, bytes: 0, idxMs: [], aliveAt: Date.now(), t0: Date.now() };
     (async () => {
       let errs = 0;
       while (alive()) {
@@ -678,7 +682,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       setFrame(withMeta);
       persistFrame(withMeta);
       if (!liveRef.current) { liveRef.current = true; pushLog('ok', `screen is live (${f.w}×${f.h}, ${hasNativeCK ? 'native' : 'web'})`); }
-    }, 110);
+    }, 90);
     playRef.current = id;
     return () => { clearInterval(id); playRef.current = null; };
   }, [connected, persistFrame, pushLog]);
@@ -726,7 +730,16 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       text: extra.text || '', ts: Date.now(),
     };
     try {
-      await backendWriteCmd(cfg, plain);
+      const write = async () => {
+        try { await backendWriteCmd(cfg, plain); }
+        catch (e) {
+          if (kind === 'move' && !extra.final) throw e;       // a passing cursor position isn't worth a retry
+          await new Promise((res) => setTimeout(res, 150));
+          await backendWriteCmd(cfg, { ...plain, ts: Date.now() });   // one retry (same seq → the PC can never run it twice)
+        }
+      };
+      if (ORDERED.has(kind)) { const pr = orderRef.current.then(write); orderRef.current = pr.catch(() => {}); await pr; }
+      else await write();
       // a plain cursor move streams several per second — don't re-fetch frames for each one
       if (kind !== 'move' || extra.final) burstFrames();
       return { ok: true, seq };
@@ -739,6 +752,35 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     }
   }, [burstFrames, beginSignIn, pushLog]);
   useEffect(() => { sendCmdRef.current = sendCmd; }, [sendCmd]);
+
+  // Restart whatever reader is running and re-ask the PC for the picture, without dropping the session. Called when
+  // the app comes back to the foreground and by the watchdog when iCloud stops answering — a loop that was awaiting
+  // a request iOS suspended would otherwise sit there while the screen says "Live (23s)".
+  const kick = useCallback((why, force) => {
+    if (!connectedRef.current) return;
+    const now = Date.now();
+    if (!force && now - lastKickRef.current < 4000) return;
+    lastKickRef.current = now; lastKeepRef.current = now; lastAskRef.current = now;
+    pushLog('info', 'restarting the stream (' + why + ')');
+    const canWrite = hasNativeCK || !!cfgRef.current.webAuthToken;
+    fetchBusyRef.current = 0; vidFetchRef.current = 0; turboErrRef.current = 0;
+    tStat.current.aliveAt = now; vidStat.current.aliveAt = now;
+    if (videoRef.current) {
+      startVideo();
+      if (hybridRef.current) { slotWantRef.current = slotTsRef.current.slice(); startTurbo(); }
+      if (canWrite) { sendCmdRef.current('video', { text: 'on' }); sendCmdRef.current('vr'); }
+    } else if (turboRef.current) {
+      slotWantRef.current = slotTsRef.current.slice();        // anything we were mid-download on can be asked for again
+      startTurbo();                                           // new loops; the old ones stop at their next step
+      if (canWrite) { sendCmdRef.current('turbo', { text: 'on' }); sendCmdRef.current('tr'); }
+    } else {
+      if (pollRef.current) clearInterval(pollRef.current);
+      pollRef.current = setInterval(() => pollFrameRef.current(), 350);
+      pollFrameRef.current();
+      if (canWrite) sendCmdRef.current('shot');
+    }
+  }, [pushLog, startTurbo, startVideo]);
+  useEffect(() => { kickRef.current = kick; }, [kick]);
 
   const connect = useCallback(() => {
     if (pollRef.current) clearInterval(pollRef.current);
@@ -767,9 +809,10 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       sendCmd('shot');
       if (c.room !== 'WEB') { sendCmd('turbo', { text: 'off' }); sendCmd('video', { text: 'off' }); }  // a bridge left in Turbo/Video goes back to the classic ring
       sendCmd('pack', { text: c.packing ? 'on' : 'off' });   // restore the frame-packing preference on the PC
-      pollRef.current = setInterval(pollFrame, 700);   // one lookup of the whole ring per tick (don't flood)
+      pollRef.current = setInterval(pollFrame, 350);   // one lookup of the whole ring per tick (don't flood)
     }
-    lastKeepRef.current = Date.now();
+    lastKeepRef.current = Date.now(); connectAtRef.current = Date.now(); lastAskRef.current = Date.now();
+    tStat.current.aliveAt = Date.now(); vidStat.current.aliveAt = Date.now(); setStalled(false);
     // Freshness watchdog + keepalive. Runs often and nudges the PC bridge with a 'shot' when the picture
     // has gone stale (so the age never silently climbs to "100s ago" — if frames stop, we actively ask
     // for one), and at least every ~16s even when fresh, so the bridge stays in its fast push mode while
@@ -777,21 +820,38 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     keepRef.current = setInterval(() => {
       const c = cfgRef.current;
       if (!(hasNativeCK || c.webAuthToken)) return;
+      const now = Date.now();
       if (videoRef.current) {                                   // keep the PC's "viewer active" flag warm (idempotent 'video on')
-        if (Date.now() - lastKeepRef.current > 12000) { lastKeepRef.current = Date.now(); sendCmd('video', { text: 'on' }); if (hybridRef.current) sendCmd('shot'); }
+        const quiet = now - (vidStat.current.aliveAt || connectAtRef.current);
+        setStalled(quiet > 4000);
+        if (quiet > 7000) { kickRef.current('iCloud stopped answering'); return; }
+        if (now - lastKeepRef.current > 8000) { lastKeepRef.current = now; sendCmd('video', { text: 'on' }); if (hybridRef.current) sendCmd('shot'); }
         return;
       }
-      if (turboRef.current) {                                   // Turbo is silent on a still screen — only keep the PC's "viewer active" flag warm
-        if (Date.now() - lastKeepRef.current > 14000) { lastKeepRef.current = Date.now(); sendCmd('shot'); }
+      if (turboRef.current) {
+        // Turbo is silent on a still screen, so "nothing arrived" proves nothing. What does: (1) the index lookups
+        // themselves stop succeeding → restart the readers; (2) we still have no first picture → ask again (the
+        // first 'turbo on' may not have landed); (3) a keepalive every 4s that also tells the PC which mode we
+        // are in, so a bridge that restarted or idled out switches itself back.
+        const quiet = now - (tStat.current.aliveAt || connectAtRef.current);
+        setStalled(quiet > 4000);
+        if (quiet > 7000) { kickRef.current('iCloud stopped answering'); return; }
+        if (!asmRef.current.base && now - lastAskRef.current > 3000) {
+          lastAskRef.current = now; lastKeepRef.current = now;
+          sendCmd('turbo', { text: 'on' }); sendCmd('tr');
+          return;
+        }
+        if (now - lastKeepRef.current > 4000) { lastKeepRef.current = now; sendCmd('shot', { text: 'T' }); }
         return;
       }
+      setStalled(false);
       const fr = lastFrameObjRef.current;
       const age = fr && fr.rxAt ? Date.now() - fr.rxAt : Infinity;   // Infinity before the first live frame
       if (age > 2500 || Date.now() - lastKeepRef.current > 16000) {
         lastKeepRef.current = Date.now();
         sendCmd('shot');
       }
-    }, 1500);
+    }, 1000);
   }, [pollFrame, sendCmd, pushLog, stopTurbo, startTurbo, turboReset, stopVideo, startVideo, videoReset]);
 
   const disconnect = useCallback(() => {
@@ -839,6 +899,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     stopTurbo(); turboReset(); stopVideo(); videoReset();
     if (wasV && !video) sendCmdRef.current('video', { text: 'off', room: activeRoomRef.current || cfgRef.current.room });   // leaving video → stop the PC encoder
     bufRef.current = []; lastTsRef.current = 0; liveRef.current = false;
+    tStat.current.aliveAt = Date.now(); connectAtRef.current = Date.now(); lastAskRef.current = Date.now(); setStalled(false);
     setFrame(null); setStatus('switching…');
     if (wasH && !hybridRef.current) sendCmdRef.current('turbo', { text: 'off', room: activeRoomRef.current || cfgRef.current.room });   // leaving Hybrid → stop the overlay engine
     if (video) {
@@ -856,7 +917,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       sendCmdRef.current('turbo', { text: 'off', room: cfgRef.current.room });
       if ((activeRoomRef.current || cfgRef.current.room) !== 'WEB') pollFrameRef.current();
       sendCmdRef.current('shot');
-      pollRef.current = setInterval(() => pollFrameRef.current(), 700);
+      pollRef.current = setInterval(() => pollFrameRef.current(), 350);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [turbo, video, hybrid]);
@@ -885,7 +946,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   }, []);
 
   return {
-    cfg, loaded, connected, status, frame, authUrl,
+    cfg, loaded, connected, status, frame, authUrl, stalled, reconnect: () => kick('you asked', true),
     native: hasNativeCK, signedIn: hasNativeCK || !!cfg.webAuthToken,
     turbo: !!turbo, turboView, turboInfo,
     video: !!video, videoSinkRef, videoInfo, setVideoStat: setVideoInfo,

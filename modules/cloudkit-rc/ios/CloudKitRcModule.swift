@@ -18,6 +18,18 @@ public class CloudKitRcModule: Module {
     return c
   }
 
+  // 2026-12-08: CloudKit's default lets an operation keep retrying for up to 7 DAYS and runs it at a relaxed
+  // priority. One request caught by the app going to the background then never finished, so the picture loop
+  // waiting on it froze for good ("Live (23s)" and climbing). Every live-path operation now runs at interactive
+  // priority and gives up after a few seconds, so the caller can simply try again.
+  private func fastConfig(_ seconds: TimeInterval) -> CKOperation.Configuration {
+    let cfg = CKOperation.Configuration()
+    cfg.qualityOfService = .userInitiated
+    cfg.timeoutIntervalForRequest = seconds
+    cfg.timeoutIntervalForResource = seconds
+    return cfg
+  }
+
   public func definition() -> ModuleDefinition {
     Name("CloudKitRc")
 
@@ -102,6 +114,8 @@ public class CloudKitRcModule: Module {
           promise.reject("ERR_CK_PUT", error.localizedDescription)
         }
       }
+      op.configuration = self.fastConfig(8)
+      op.queuePriority = .veryHigh
       self.container.publicCloudDatabase.add(op)
     }
 
@@ -139,6 +153,7 @@ public class CloudKitRcModule: Module {
           promise.resolve("[]")
         }
       }
+      op.configuration = self.fastConfig(12)
       self.container.publicCloudDatabase.add(op)
     }
 
