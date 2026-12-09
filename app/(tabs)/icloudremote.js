@@ -65,6 +65,7 @@ const PIC_OPTS = [['fast', 'Fast'], ['clear', 'Clear'], ['text', 'Text']];
 
 // 24×24 stroked line icons.
 const ICONS = {
+  rotate: ['M4 12a8 8 0 1 1 3 6.2', 'M4 19v-5h5'],
   monitor: ['M3 5h18v11H3z', 'M9 20h6', 'M12 16v4'],
   bolt: ['M13 3 4 14h6l-1 7 9-11h-6z'],
   film: ['M4 4h16v16H4z', 'M4 9h16', 'M4 15h16', 'M9 4v16', 'M15 4v16'],
@@ -290,6 +291,11 @@ export default function ICloudRemoteScreen() {
   const [precision, setPrecision] = useState(false); // trackpad mode (relative, fine) vs touch mode (tap where you touch)
   const precisionRef = useRef(false);
   useEffect(() => { precisionRef.current = precision; }, [precision]);
+  // Phone held upright: the PC picture is turned on its side so it fills the phone (about 3x bigger targets).
+  const [rotPref, setRotPref] = useState(null);       // null = automatic
+  const rotRef = useRef(false);
+  const outerRef = useRef({ w: 1, h: 1 });
+  const [outerDim, setOuterDim] = useState({ w: 0, h: 0 });
   const [webUrl, setWebUrl] = useState('');
 
   // the floating button fades back when you haven't touched anything for a few seconds
@@ -466,20 +472,45 @@ export default function ICloudRemoteScreen() {
   // ---------- touch: tap clicks · hold right-clicks · drag moves (or scrolls on Web) · pinch zooms ----------
   const g = useRef({}).current;
   const dist = (a, b) => Math.hypot(a.locationX - b.locationX, a.locationY - b.locationY) || 1;
+  // touch position inside the (possibly turned) picture area
+  const P = (t) => (rotRef.current
+    ? { locationX: t.locationY, locationY: (outerRef.current.w > 1 ? outerRef.current.w : box.current.h) - t.locationX }
+    : { locationX: t.locationX, locationY: t.locationY });
   const startPinch = (ts) => {
     clearTimeout(g.longTimer);
     if (g.tracking && dragModeRef.current) rawSend('up', {});
     g.tracking = false; g.multi = true;
-    const a = ts[0], b = ts[1];
+    const a = P(ts[0]), b = P(ts[1]);
     const mx = (a.locationX + b.locationX) / 2, my = (a.locationY + b.locationY) / 2;
     const cx = box.current.w / 2, cy = box.current.h / 2;
     const z0 = zoomRef.current, o = offRef.current;
-    g.pinch = { d0: dist(a, b), z0, ax: cx + (mx - cx - o.x) / z0, ay: cy + (my - cy - o.y) / z0 };
+    // zoomed in: two fingers zoom + pan the picture. Not zoomed: wait to see if it is a pinch or a scroll.
+    g.pinch = { d0: dist(a, b), z0, ax: cx + (mx - cx - o.x) / z0, ay: cy + (my - cy - o.y) / z0,
+      mode: (z0 > 1.01 || webRef.current) ? 'zoom' : null, mx0: mx, my0: my, sx: mx, sy: my };
   };
   const updatePinch = (ts) => {
-    const a = ts[0], b = ts[1], p = g.pinch;
+    const a = P(ts[0]), b = P(ts[1]), p = g.pinch;
     const mx = (a.locationX + b.locationX) / 2, my = (a.locationY + b.locationY) / 2;
     const cx = box.current.w / 2, cy = box.current.h / 2;
+    if (!p.mode) {
+      const ratio = dist(a, b) / p.d0;
+      if (Math.abs(ratio - 1) > 0.14) p.mode = 'zoom';
+      else if (Math.hypot(mx - p.mx0, my - p.my0) > 14) {
+        p.mode = 'scroll';
+        // the wheel turns where the PC's pointer is, so park it under the fingers first (trackpad mode keeps its pointer)
+        if (!precisionRef.current) { const at = mapPt(p.mx0, p.my0); if (at) { rawSend('move', at); setCursor(at); } }
+      } else return;
+    }
+    if (p.mode === 'scroll') {
+      const f = frameRef.current; if (!f) return;
+      const scale = Math.min(box.current.w / f.w, box.current.h / f.h) || 1;
+      const dYpc = (my - p.sy) / scale;
+      if (Math.abs(dYpc) >= 50 && inflight.current <= 3) {
+        p.sy = my;
+        rawSend('wheel', { dy: Math.round(-dYpc / 6) });
+      }
+      return;
+    }
     const z = Math.max(1, Math.min(MAX_ZOOM, (p.z0 * dist(a, b)) / p.d0));
     applyZP(z, mx - cx - z * (p.ax - cx), my - cy - z * (p.ay - cy));
   };
@@ -506,8 +537,8 @@ export default function ICloudRemoteScreen() {
         const ts = e.nativeEvent.touches;
         g.moved = false; g.tracking = false; g.longFired = false; g.pinch = null; g.multi = false; g.last = null; g.webDragged = false;
         if (ts && ts.length >= 2) { startPinch(ts); return; }
-        const { locationX: lx, locationY: ly } = e.nativeEvent;
-        g.start = { lx, ly };
+        const { locationX: lx, locationY: ly } = P(e.nativeEvent);
+        g.start = { lx, ly }; g.t0 = Date.now(); g.maxD = 0;
         g.longTimer = setTimeout(() => {
           if (g.moved || g.multi) return;
           const p = (precisionRef.current && cursorRef.current) ? cursorRef.current : mapPt(lx, ly);
@@ -523,7 +554,7 @@ export default function ICloudRemoteScreen() {
         if (ts && ts.length >= 2) { if (!g.pinch) startPinch(ts); else updatePinch(ts); return; }
         if (g.multi) return;
         if (webRef.current) {
-          const { locationX: wx, locationY: wy } = e.nativeEvent;
+          const { locationX: wx, locationY: wy } = P(e.nativeEvent);
           if (!g.tracking) {
             if (Math.abs(gs.dx) < 12 && Math.abs(gs.dy) < 12) return;
             g.tracking = true; g.webDragged = true; clearTimeout(g.longTimer);
@@ -538,13 +569,16 @@ export default function ICloudRemoteScreen() {
           }
           return;
         }
-        const { locationX: lx, locationY: ly } = e.nativeEvent;
+        const { locationX: lx, locationY: ly } = P(e.nativeEvent);
+        g.maxD = Math.max(g.maxD || 0, Math.hypot(lx - g.start.lx, ly - g.start.ly));
         if (!g.tracking) {
-          if (Math.abs(gs.dx) < 8 && Math.abs(gs.dy) < 8) return;
+          // a finger always wobbles a little: a short, small slide is still a tap (see release)
+          if (Math.abs(gs.dx) < 10 && Math.abs(gs.dy) < 10) return;
+          if (!dragModeRef.current && Date.now() - g.t0 < 220 && g.maxD < 20) return;
           g.moved = true; g.tracking = true; clearTimeout(g.longTimer);
           if (precisionRef.current) {
             g.precPos = cursorRef.current || mapPt(g.start.lx, g.start.ly);
-            g.precPrev = { lx, ly };
+            g.precPrev = { lx, ly }; g.precT = Date.now();
           }
           if (dragModeRef.current) {
             const p0 = precisionRef.current ? g.precPos : mapPt(g.start.lx, g.start.ly);
@@ -558,11 +592,27 @@ export default function ICloudRemoteScreen() {
           const pPrev = mapPt(g.precPrev.lx, g.precPrev.ly);
           const f = frameRef.current;
           if (pPrev && f) {
-            const GAIN = 2.6;
-            const nx = Math.max(0, Math.min(f.w, g.precPos.x + (p.x - pPrev.x) / GAIN));
-            const ny = Math.max(0, Math.min(f.h, g.precPos.y + (p.y - pPrev.y) / GAIN));
+            // slow finger = fine aiming, fast finger = crosses the screen in one swipe
+            const tNow = Date.now(), dt = Math.max(8, tNow - (g.precT || tNow));
+            const speed = Math.hypot(lx - g.precPrev.lx, ly - g.precPrev.ly) / dt;   // points per ms
+            const k = Math.max(0.4, Math.min(2.2, 0.4 + speed * 1.8));
+            const nx = Math.max(0, Math.min(f.w, g.precPos.x + (p.x - pPrev.x) * k));
+            const ny = Math.max(0, Math.min(f.h, g.precPos.y + (p.y - pPrev.y) * k));
+            target = { x: nx, y: ny };
+            g.precPos = target; g.precPrev = { lx, ly }; g.precT = tNow;
             target = { x: Math.round(nx), y: Math.round(ny) };
-            g.precPos = target; g.precPrev = { lx, ly };
+            // zoomed in: the picture follows the pointer so it never leaves the screen
+            const z = zoomRef.current;
+            if (z > 1.01) {
+              const bw = box.current.w, bh = box.current.h, o = offRef.current;
+              const sc = Math.min(bw / f.w, bh / f.h);
+              const sx = bw / 2 + o.x + z * ((bw - f.w * sc) / 2 + nx * sc - bw / 2);
+              const sy = bh / 2 + o.y + z * ((bh - f.h * sc) / 2 + ny * sc - bh / 2);
+              const M = 44; let ox = o.x, oy = o.y;
+              if (sx < M) ox += M - sx; else if (sx > bw - M) ox -= sx - (bw - M);
+              if (sy < M) oy += M - sy; else if (sy > bh - M) oy -= sy - (bh - M);
+              if (ox !== o.x || oy !== o.y) applyZP(z, ox, oy);
+            }
           }
         }
         setCursor(target);
@@ -574,7 +624,7 @@ export default function ICloudRemoteScreen() {
       },
       onPanResponderRelease: (e) => {
         clearTimeout(g.longTimer);
-        const { locationX: lx, locationY: ly } = e.nativeEvent;
+        const { locationX: lx, locationY: ly } = P(e.nativeEvent);
         if (g.multi) { g.pinch = null; g.multi = false; return; }
         if (webRef.current) {
           if (g.longFired) { g.tracking = false; g.webDragged = false; return; }
@@ -710,6 +760,18 @@ export default function ICloudRemoteScreen() {
     : (isTurbo && turboLive) ? (stale ? `No picture for ${frameAgeS}s` : `Live · ${r.turboInfo.fps} fps · ${r.turboInfo.kbs} KB/s`)
     : r.frame ? (stale ? `Frozen ${frameAgeS}s` : (frameAgeS <= 2 ? (fps >= 2 ? `Live · ${fps} fps` : 'Live') : `Live · ${frameAgeS}s`))
     : r.connected ? (errish ? 'Can’t reach iCloud' : 'Waiting for the PC…') : 'Not connected';
+  const isPhone = Math.min(winW, winH) < 600;
+  const kbUp = kbHeight > 0 && (barFocused || kbActive);
+  const rot = (rotPref == null ? (isPhone && winH > winW) : rotPref) && !kbUp && mode !== 'web';
+  const oW = outerDim.w || winW, oH = outerDim.h || Math.max(1, winH - 60);   // until the first layout pass reports in
+  const rotPrev = useRef(rot);
+  useEffect(() => {
+    rotRef.current = rot;
+    const ow = oW, oh = oH;
+    const b = rot ? { w: oh, h: ow } : { w: ow, h: oh };
+    box.current = b; setBoxDim(b);
+    if (rotPrev.current !== rot) { rotPrev.current = rot; applyZP(1, 0, 0); }
+  }, [rot, oW, oH, applyZP]);
   const hasPicture = usingVideo ? videoLive : (turboLive || !!(r.frame && r.frame.jpeg));
   const liveDot = errish ? t.red : (hasPicture && !stale) ? '#30D158' : r.connected ? '#FF9F0A' : '#8E8E93';
   const deviceName = device === 'web' ? 'Web browser' : pcName;
@@ -905,9 +967,12 @@ export default function ICloudRemoteScreen() {
       <StatusBar hidden />
       <View
         style={s.screenWrap}
-        onLayout={(e) => { const w = e.nativeEvent.layout.width, h = e.nativeEvent.layout.height; box.current = { w, h }; setBoxDim({ w, h }); }}
+        onLayout={(e) => { const w = e.nativeEvent.layout.width, h = e.nativeEvent.layout.height; outerRef.current = { w, h }; setOuterDim({ w, h }); }}
         {...pan.panHandlers}
       >
+       <View pointerEvents="none" style={rot
+         ? { position: 'absolute', width: oH, height: oW, left: (oW - oH) / 2, top: (oH - oW) / 2, transform: [{ rotate: '90deg' }] }
+         : StyleSheet.absoluteFill}>
         {usingVideo && r.connected ? (
           <View style={[StyleSheet.absoluteFill, { transform: [{ translateX: off.x }, { translateY: off.y }, { scale: zoom }] }]} pointerEvents="none">
             <VideoCanvas sinkRef={activeVideoSinkRef} onStat={onVidStat} />
@@ -938,6 +1003,7 @@ export default function ICloudRemoteScreen() {
             </Svg>
           </View>
         ) : null}
+       </View>
       </View>
 
       {/* ---------- typing bar: always at the bottom, you see what you write before it goes to the PC ---------- */}
@@ -1023,6 +1089,8 @@ export default function ICloudRemoteScreen() {
               <MiniFab s={s} icon="settings" label="Session options" onPress={() => { setFabOpen(false); setDrawerOpen(true); }} />
               <MiniFab s={s} icon={precision ? 'hand' : 'trackpad'} label={precision ? 'Touch mode' : 'Trackpad mode'}
                 onPress={() => { setFabOpen(false); const n = !precision; setPrecision(n); showToast(n ? 'Trackpad mode — drag to move, tap to click' : 'Touch mode — tap where you want to click', 'wait'); }} />
+              <MiniFab s={s} icon="rotate" label={rot ? 'Upright picture' : 'Sideways (bigger)'}
+                onPress={() => { setFabOpen(false); setRotPref(!rot); showToast(!rot ? 'Picture turned sideways — turn the phone' : 'Picture upright', 'wait'); }} />
               <MiniFab s={s} icon="keyboard" label="Keyboard" onPress={openKeyboard} />
             </>
           ) : null}
@@ -1183,7 +1251,7 @@ export default function ICloudRemoteScreen() {
           </Section>
 
           <Section s={s} t={t} title="Support" open={secOpen.more} onToggle={() => toggleSec('more')}>
-            <Text style={s.rowHint}>Tap = click · double-tap = double-click · hold = right-click · drag = move · pinch = zoom · two fingers = pan.</Text>
+            <Text style={s.rowHint}>Tap = click · double-tap = double-click · hold = right-click · drag = move · pinch = zoom · two fingers = scroll (pan when zoomed in).</Text>
             {r.connected && !r.signedIn ? <Row s={s} icon="lock" label="Sign in to control" onPress={drawerDo(r.beginSignIn)} /> : null}
             <Row s={s} icon="log" label="Error log" onPress={drawerDo(() => setLogOpen(true))} />
             <Row s={s} icon="gauge" label="Network test" hint="CKAsset vs string field, ~2MB" onPress={drawerDo(runNetworkTest)} />
