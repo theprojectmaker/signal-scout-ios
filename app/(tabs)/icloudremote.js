@@ -786,9 +786,9 @@ export default function ICloudRemoteScreen() {
     const now = Date.now(), rows = [];
     const cloudOk = hbOkAtRef.current && now - hbOkAtRef.current < 13000;
     rows.push(!hbOkAtRef.current && !hbErr
-      ? { k: 'cloud', c: AMBER, label: 'iCloud from this iPad', text: 'Checking…' }
-      : cloudOk ? { k: 'cloud', c: GREEN, label: 'iCloud from this iPad', text: 'Connected' }
-      : { k: 'cloud', c: RED, label: 'iCloud from this iPad', text: hbErr ? `Not reachable · ${hbErr}` : 'Not answering' });
+      ? { k: 'cloud', c: AMBER, label: isPhone ? 'iCloud from this iPhone' : 'iCloud from this iPad', text: 'Checking…' }
+      : cloudOk ? { k: 'cloud', c: GREEN, label: isPhone ? 'iCloud from this iPhone' : 'iCloud from this iPad', text: 'Connected' }
+      : { k: 'cloud', c: RED, label: isPhone ? 'iCloud from this iPhone' : 'iCloud from this iPad', text: hbErr ? `Not reachable · ${hbErr}` : 'Not answering' });
     const hb = sessHb, hbAge = hb ? now - hb.at : Infinity;
     const pcUp = !!hb && hbAge < 50000;
     rows.push(!cloudOk && !hb ? { k: 'pc', c: GREY, label: 'PC bridge', text: 'Unknown until iCloud answers' }
