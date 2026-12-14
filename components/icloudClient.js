@@ -14,7 +14,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const FRAME_CACHE = 'icloud_last_frame_v1';   // the last screen, so a reopen shows it instantly
 import Constants from 'expo-constants';
-import { hasNativeCK, nativePut, nativeGet, hasContainer2, nativeGetFrom, nativePutTo, HQ_CONTAINER } from './icloudNative';
+import { nativeReset, hasNativeCK, nativePut, nativeGet, hasContainer2, nativeGetFrom, nativePutTo, HQ_CONTAINER } from './icloudNative';
 import { createAssembler, ingest, sequence, applyMsg, snapshot, TURBO_SLOTS, turboIdxNames, turboPayName } from './turboAssembler';
 
 const RC = (Constants.expoConfig && Constants.expoConfig.extra && Constants.expoConfig.extra.rc) || {};
@@ -172,6 +172,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   const lastPlayTsRef = useRef(0);
   const turboTokenRef = useRef(0);                         // bumping it stops the running Turbo loops
   const fetchBusyRef = useRef(0);
+  const lastResetRef = useRef(0);
   const screenSzRef = useRef({ w: 0, h: 0 });              // the PC's real screen size (for tap mapping)
   const lastResyncRef = useRef(0);
   const turboErrRef = useRef(0);
@@ -766,6 +767,12 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     if (!force && now - lastKickRef.current < 4000) return;
     lastKickRef.current = now; lastKeepRef.current = now; lastAskRef.current = now;
     pushLog('info', 'restarting the stream (' + why + ')');
+    // requests frozen with the app block everything queued behind them: clear them out first (not on every
+    // watchdog kick, or a slow network would never get one request finished)
+    if (hasNativeCK && (force || why === 'app reopened' || now - lastResetRef.current > 30000)) {
+      lastResetRef.current = now;
+      nativeReset().then((n) => { if (n) pushLog('info', 'cleared ' + n + ' stuck iCloud request(s)'); });
+    }
     const canWrite = hasNativeCK || !!cfgRef.current.webAuthToken;
     fetchBusyRef.current = 0; vidFetchRef.current = 0; turboErrRef.current = 0;
     tStat.current.aliveAt = now; vidStat.current.aliveAt = now;

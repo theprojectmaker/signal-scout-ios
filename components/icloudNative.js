@@ -71,3 +71,10 @@ export const hasAiAsset = !!CloudKitRc && typeof CloudKitRc.putRecordWithAsset =
 export async function nativePutWithAsset(recordType, recordName, fields, filePath, assetField) {
   return CloudKitRc.putRecordWithAsset(recordType, recordName, JSON.stringify(fields), filePath, assetField);
 }
+
+// Cancel every native iCloud request still in flight and reconnect. Resolves with how many were stuck (0 on an
+// older build that lacks it).
+export async function nativeReset() {
+  if (!CloudKitRc || typeof CloudKitRc.resetConnection !== 'function') return 0;
+  try { return (await withTimeout(CloudKitRc.resetConnection(), 3000, 'iCloud reset')) || 0; } catch (e) { return 0; }
+}

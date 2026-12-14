@@ -2,7 +2,7 @@ import ExpoModulesCore
 import CloudKit
 
 public class CloudKitRcModule: Module {
-  private let container = CKContainer(identifier: "iCloud.com.solyapps.signalscout")
+  private var container = CKContainer(identifier: "iCloud.com.solyapps.signalscout")
   // schema numeric fields that are Int(64); everything else numeric (x/y/dx/dy) is Double.
   private let intKeys: Set<String> = ["seq", "ts", "w", "h"]
   // Second container (2026-11-30, the 1080p/15fps video experiment) — cached by identifier so a
@@ -36,11 +36,25 @@ public class CloudKitRcModule: Module {
     cfg.timeoutIntervalForResource = limit
     return cfg
   }
+  // 2026-12-14: a request that iOS froze with the app can stay stuck forever, and everything sent after it then
+  // waits behind it (the log showed every read and write timing out at once, on both devices, until the app was
+  // force-closed). Every live request is now tracked: one that overruns its limit is cancelled and reported, and
+  // resetConnection() cancels them all and opens a fresh connection to iCloud.
+  private let liveOps = NSHashTable<CKOperation>.weakObjects()
+  private let opsLock = NSLock()
+  private func run(_ op: CKDatabaseOperation, limit: TimeInterval, onStuck: @escaping () -> Void) {
+    opsLock.lock(); liveOps.add(op); opsLock.unlock()
+    container.publicCloudDatabase.add(op)
+    DispatchQueue.global().asyncAfter(deadline: .now() + limit + 3) { [weak op] in
+      if let op = op, !op.isFinished { op.cancel() }
+      onStuck()
+    }
+  }
   private func noteFailure(_ error: Error) {
     let ns = error as NSError
     let code = (error as? CKError)?.code
     let network = code == .networkFailure || code == .networkUnavailable || code == .serviceUnavailable
-      || code == .requestRateLimited || code == .operationCancelled
+      || code == .requestRateLimited
       || ns.domain == NSURLErrorDomain || ns.localizedDescription.lowercased().contains("timed out")
     if network { slowUntil = Date().addingTimeInterval(600) }
   }
@@ -103,12 +117,25 @@ public class CloudKitRcModule: Module {
       self.container.publicCloudDatabase.add(op)
     }
 
+    // resetConnection: cancel every request still in flight and talk to iCloud over a fresh connection.
+    AsyncFunction("resetConnection") { () -> Int in
+      self.opsLock.lock()
+      let ops = self.liveOps.allObjects
+      self.liveOps.removeAllObjects()
+      self.opsLock.unlock()
+      var n = 0
+      for op in ops where !op.isFinished { op.cancel(); n += 1 }
+      self.container = CKContainer(identifier: "iCloud.com.solyapps.signalscout")
+      return n
+    }
+
     // putRecord: create-or-overwrite a record with a CLIENT-CHOSEN name (the command slots).
     // .allKeys ignores the change tag, so overwriting an existing slot just works.
     AsyncFunction("putRecord") { (recordType: String, recordName: String, fieldsJSON: String, promise: Promise) in
+      let p = Once(promise)
       guard let data = fieldsJSON.data(using: .utf8),
             let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-        promise.reject("ERR_CK_JSON", "bad fieldsJSON")
+        p.reject("ERR_CK_JSON", "bad fieldsJSON")
         return
       }
       let record = CKRecord(recordType: recordType, recordID: CKRecord.ID(recordName: recordName))
@@ -124,21 +151,22 @@ public class CloudKitRcModule: Module {
       op.modifyRecordsResultBlock = { result in
         switch result {
         case .success:
-          promise.resolve(recordName)
+          p.resolve(recordName)
         case .failure(let error):
           self.noteFailure(error)
-          promise.reject("ERR_CK_PUT", error.localizedDescription)
+          p.reject("ERR_CK_PUT", error.localizedDescription)
         }
       }
       op.configuration = self.fastConfig(8)
       op.queuePriority = .veryHigh
-      self.container.publicCloudDatabase.add(op)
+      self.run(op, limit: op.configuration.timeoutIntervalForResource) { p.reject("ERR_CK_STUCK", "iCloud did not answer") }
     }
 
     // getRecords: fetch records BY NAME in one request. Unlike a query (whose index lags ~20s) a
     // fetch sees a new record in well under a second. Returns a JSON array of the ones that exist;
     // names with no record are simply left out.
     AsyncFunction("getRecords") { (names: [String], promise: Promise) in
+      let p = Once(promise)
       let ids = names.map { CKRecord.ID(recordName: $0) }
       let op = CKFetchRecordsOperation(recordIDs: ids)
       var results: [[String: Any]] = []
@@ -159,19 +187,19 @@ public class CloudKitRcModule: Module {
           let partial = (error as? CKError)?.code == .partialFailure
           if !partial {
             self.noteFailure(error)
-            promise.reject("ERR_CK_GET", error.localizedDescription)
+            p.reject("ERR_CK_GET", error.localizedDescription)
             return
           }
         }
         if let data = try? JSONSerialization.data(withJSONObject: results),
            let str = String(data: data, encoding: .utf8) {
-          promise.resolve(str)
+          p.resolve(str)
         } else {
-          promise.resolve("[]")
+          p.resolve("[]")
         }
       }
       op.configuration = self.fastConfig(12)
-      self.container.publicCloudDatabase.add(op)
+      self.run(op, limit: op.configuration.timeoutIntervalForResource) { p.reject("ERR_CK_STUCK", "iCloud did not answer") }
     }
 
     // ---- network diagnostic (Goal 2 of the 2026-11-28 relay-quality brief): is the ~100-220KB/s
@@ -303,4 +331,15 @@ public class CloudKitRcModule: Module {
       }
     }
   }
+}
+
+// Settles a promise once: a request can be answered by iCloud, cancelled, or given up on, in any order.
+private final class Once {
+  private let promise: Promise
+  private var done = false
+  private let lock = NSLock()
+  init(_ p: Promise) { promise = p }
+  private func take() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+  func resolve(_ value: Any?) { if take() { promise.resolve(value) } }
+  func reject(_ code: String, _ message: String) { if take() { promise.reject(code, message) } }
 }
