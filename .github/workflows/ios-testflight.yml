@@ -62,6 +62,16 @@ jobs:
       - name: Build the Games-tab data
         run: node scripts/build-games-tab.mjs
 
+      # components/rcSeed.js is EMPTY in this public repo. The RC_SEED secret (the iCloud signing key, JSON) is written into
+      # it for THIS build only, so the remote can use api.apple-cloudkit.com when the phone's own iCloud connection is
+      # blocked. Without the secret the build still works, on the phone's own connection only.
+      - name: Write the iCloud signing key for this build only
+        env:
+          RC_SEED: ${{ secrets.RC_SEED }}
+        run: |
+          if [ -z "$RC_SEED" ]; then echo "::warning::No RC_SEED secret: this build uses the phone's own iCloud connection only"; exit 0; fi
+          node -e "const s=JSON.parse(process.env.RC_SEED); if(!s.keyId||!s.d||!s.container) throw new Error('RC_SEED is missing keyId/d/container'); require('fs').writeFileSync('components/rcSeed.js', '// Written by the build pipeline for this build only.\nexport const RC_SEED = ' + JSON.stringify(process.env.RC_SEED) + ';\n'); console.log('signing key written for container ' + s.container)"
+
       - name: Apply native patches (expo-nearby-connections fix)
         run: npx --yes patch-package
 

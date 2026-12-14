@@ -1,5 +1,6 @@
 import ExpoModulesCore
 import CloudKit
+import CryptoKit
 
 public class CloudKitRcModule: Module {
   private var container = CKContainer(identifier: "iCloud.com.solyapps.signalscout")
@@ -127,6 +128,17 @@ public class CloudKitRcModule: Module {
       for op in ops where !op.isFinished { op.cancel(); n += 1 }
       self.container = CKContainer(identifier: "iCloud.com.solyapps.signalscout")
       return n
+    }
+
+    // ckSign (2026-12-14): signature for a CloudKit web-services request made with a server-to-server key, so the app
+    // can use api.apple-cloudkit.com (the route Postline and Classroom use) when the phone's own iCloud connection is
+    // blocked. Signs  <date>:<base64 sha256(body)>:<subpath>  with ECDSA P-256 / SHA-256; returns DER base64, "" on error.
+    Function("ckSign") { (keyHex: String, date: String, body: String, subpath: String) -> String in
+      guard let raw = ckHexData(keyHex), raw.count == 32,
+            let key = try? P256.Signing.PrivateKey(rawRepresentation: raw) else { return "" }
+      let bodyHash = Data(SHA256.hash(data: Data(body.utf8))).base64EncodedString()
+      guard let sig = try? key.signature(for: Data("\(date):\(bodyHash):\(subpath)".utf8)) else { return "" }
+      return sig.derRepresentation.base64EncodedString()
     }
 
     // putRecord: create-or-overwrite a record with a CLIENT-CHOSEN name (the command slots).
@@ -342,4 +354,25 @@ private final class Once {
   private func take() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
   func resolve(_ value: Any?) { if take() { promise.resolve(value) } }
   func reject(_ code: String, _ message: String) { if take() { promise.reject(code, message) } }
+}
+
+private func ckHexData(_ hex: String) -> Data? {
+  let chars = Array(hex.utf8)
+  if chars.count % 2 != 0 { return nil }
+  var out = Data(capacity: chars.count / 2)
+  var i = 0
+  while i < chars.count {
+    guard let hi = ckNibble(chars[i]), let lo = ckNibble(chars[i + 1]) else { return nil }
+    out.append(hi << 4 | lo)
+    i += 2
+  }
+  return out
+}
+private func ckNibble(_ c: UInt8) -> UInt8? {
+  switch c {
+  case 48...57: return c - 48
+  case 97...102: return c - 87
+  case 65...70: return c - 55
+  default: return nil
+  }
 }

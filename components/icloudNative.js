@@ -78,3 +78,9 @@ export async function nativeReset() {
   if (!CloudKitRc || typeof CloudKitRc.resetConnection !== 'function') return 0;
   try { return (await withTimeout(CloudKitRc.resetConnection(), 3000, 'iCloud reset')) || 0; } catch (e) { return 0; }
 }
+
+// Signs a CloudKit web-services request with the build's server-to-server key (see ckSign in the Swift module).
+// null on web / older builds that lack it.
+export const nativeSign = (CloudKitRc && typeof CloudKitRc.ckSign === 'function')
+  ? (keyHex, date, body, subpath) => CloudKitRc.ckSign(keyHex, date, body, subpath)
+  : null;

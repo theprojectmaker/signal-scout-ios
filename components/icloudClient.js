@@ -14,7 +14,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const FRAME_CACHE = 'icloud_last_frame_v1';   // the last screen, so a reopen shows it instantly
 import Constants from 'expo-constants';
-import { nativeReset, hasNativeCK, nativePut, nativeGet, hasContainer2, nativeGetFrom, nativePutTo, HQ_CONTAINER } from './icloudNative';
+import { RC_SEED } from './rcSeed';
+import { nativeSign, nativeReset, hasNativeCK, nativePut, nativeGet, hasContainer2, nativeGetFrom, nativePutTo, HQ_CONTAINER } from './icloudNative';
 import { createAssembler, ingest, sequence, applyMsg, snapshot, TURBO_SLOTS, turboIdxNames, turboPayName } from './turboAssembler';
 
 const RC = (Constants.expoConfig && Constants.expoConfig.extra && Constants.expoConfig.extra.rc) || {};
@@ -88,6 +89,61 @@ async function viaNative(nativeFn, webFn, canWeb) {
     const r = await webFn(); nat.webOkAt = Date.now(); return r;
   }
 }
+// SIGNED WEB ROUTE (2026-12-14). On some Wi-Fi the phone's own iCloud connection fails completely (CKError 4 on every
+// read and write, both devices) while api.apple-cloudkit.com — the address Postline and Classroom use — keeps working.
+// When the build carries the signing key, every read and write goes there first, signed on the device; the phone's own
+// connection is the fallback. Same database, same records, so the PC bridge needs no change.
+const SEED_KEY = 'icloud_remote_seed_v1';
+let seed = null;
+function takeSeed(str) {
+  try { const s = str ? JSON.parse(str) : null; if (s && s.keyId && s.d && s.container) { seed = s; return true; } } catch (e) { /* ignore */ }
+  return false;
+}
+if (takeSeed(RC_SEED)) AsyncStorage.setItem(SEED_KEY, RC_SEED).catch(() => {});
+else AsyncStorage.getItem(SEED_KEY).then((v) => { if (!seed) takeSeed(v); }).catch(() => {});
+const canSigned = () => !!(seed && nativeSign);
+let ckSkew = 0;
+async function ckSigned(op, body, timeoutMs = 15000) {
+  const sub = `/database/1/${seed.container}/${seed.environment || 'production'}/public/records/${op}`;
+  const b = JSON.stringify(body);
+  const date = new Date(Date.now() + ckSkew).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const sig = nativeSign(seed.d, date, b, sub);
+  if (!sig) throw new Error('could not sign the iCloud request');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch('https://api.apple-cloudkit.com' + sub, {
+      method: 'POST', body: b, signal: ctrl.signal,
+      headers: { 'Content-Type': 'text/plain', 'X-Apple-CloudKit-Request-KeyID': seed.keyId, 'X-Apple-CloudKit-Request-ISO8601Date': date, 'X-Apple-CloudKit-Request-SignatureV1': sig },
+    });
+    try { const d = Date.parse(res.headers.get('date') || ''); if (!isNaN(d)) { const diff = d - Date.now(); ckSkew = Math.abs(diff) > 20000 ? diff : 0; } } catch (e) { /* ignore */ }
+    const text = await res.text();
+    let json; try { json = JSON.parse(text); } catch (e) { json = { raw: text }; }
+    if (!res.ok) throw new Error(`iCloud web ${res.status}: ${json.serverErrorCode || String(text).slice(0, 100)}`);
+    return json;
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error('iCloud web request timed out');
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+const signedPost = (cfg, op, body) => ckSigned(op, body);
+// Signed route first; after three failures in a row, the phone's own connection for a minute.
+const sg = { fails: 0, nativeUntil: 0, okAt: 0, notify: null };
+async function viaSigned(signedFn, nativeFn) {
+  if (hasNativeCK && Date.now() < sg.nativeUntil) {
+    try { return await nativeFn(); } catch (e) { sg.nativeUntil = 0; }
+  }
+  try { const r = await signedFn(); sg.fails = 0; sg.okAt = Date.now(); return r; }
+  catch (e) {
+    sg.fails++;
+    if (!hasNativeCK || sg.fails < 3) throw e;
+    sg.fails = 0; sg.nativeUntil = Date.now() + 60000;
+    if (sg.notify) sg.notify(String((e && e.message) || e));
+    return nativeFn();
+  }
+}
+export const routeInfo = () => ({ signed: canSigned(), signedOk: canSigned() && Date.now() - sg.okAt < 15000, onNative: Date.now() < sg.nativeUntil });
+export const onRouteFallback = (fn) => { sg.notify = fn; };
 const SLOTS = 16;
 const ORDERED = new Set(['click', 'dblclick', 'rightclick', 'down', 'up', 'type', 'key']);
 const slotName = (room, seq) => `cmd-${room}-${seq % SLOTS}`;
@@ -117,19 +173,24 @@ const normWebFrame = (rec) => {
 // new ring-writing bridge (8 fresh frames) or an old single-record one (just the legacy frame).
 async function backendRingFrames(cfg) {
   const names = [...ringNames(cfg.room), frameName(cfg.room)];
-  const web = async () => {
-    const resp = await ckPost(hasNativeCK ? bk(cfg) : cfg, 'lookup', { records: names.map((n) => ({ recordName: n })) });
+  const web = async (post = ckPost) => {
+    const resp = await post(hasNativeCK ? bk(cfg) : cfg, 'lookup', { records: names.map((n) => ({ recordName: n })) });
     return (resp.records || []).map(normWebFrame).filter(Boolean).sort((a, b) => b.ts - a.ts);
   };
+  if (canSigned()) return viaSigned(() => web(signedPost), async () => {
+    const recs = await nativeGet(names);
+    return (recs || []).map(normNativeFrame).filter(Boolean).sort((a, b) => b.ts - a.ts);
+  });
   if (!hasNativeCK) return web();
   return viaNative(async () => {
     const recs = await nativeGet(names);                          // missing slots are simply omitted
     return (recs || []).map(normNativeFrame).filter(Boolean).sort((a, b) => b.ts - a.ts);
-  }, web, !!bk(cfg).token);
+  }, () => web(), !!bk(cfg).token);
 }
 // Look records up by name (native or web) and return plain {name, ts, seq, w, h, jpeg} objects. Used by Turbo,
 // which polls tiny index records and then downloads only the payload records that changed.
 async function backendLookup(cfg, names) {
+  if (canSigned()) return viaSigned(() => webLookup(cfg, names, signedPost), () => nativeLookup(names));
   if (hasNativeCK) return viaNative(() => nativeLookup(names), () => webLookup(bk(cfg), names), !!bk(cfg).token);
   return webLookup(cfg, names);
 }
@@ -139,8 +200,8 @@ async function nativeLookup(names) {
     return (recs || []).map((r) => ({ name: r.recordName, ts: Number(r.ts) || 0, seq: Number(r.seq) || 0, w: Number(r.w) || 0, h: Number(r.h) || 0, jpeg: r.jpeg, mod: Number(r._modified) || 0 }));
   }
 }
-async function webLookup(cfg, names) {
-  const resp = await ckPost(cfg, 'lookup', { records: names.map((n) => ({ recordName: n })) });
+async function webLookup(cfg, names, post = ckPost) {
+  const resp = await post(cfg, 'lookup', { records: names.map((n) => ({ recordName: n })) });
   return (resp.records || []).filter((rec) => rec && rec.fields).map((rec) => {
     const v = (k) => (rec.fields[k] ? rec.fields[k].value : undefined);
     return { name: rec.recordName, ts: Number(v('ts')) || 0, seq: Number(v('seq')) || 0, w: Number(v('w')) || 0, h: Number(v('h')) || 0, jpeg: v('jpeg'), mod: (rec.modified && Number(rec.modified.timestamp)) || 0 };
@@ -148,12 +209,13 @@ async function webLookup(cfg, names) {
 }
 async function backendWriteCmd(cfg, plain) {
   const name = slotName(cfg.room, plain.seq);
+  if (canSigned()) return viaSigned(() => webWriteCmd(cfg, name, plain, signedPost), () => nativePut('RCCmd', name, plain));
   if (hasNativeCK) return viaNative(() => nativePut('RCCmd', name, plain), () => webWriteCmd(bk(cfg), name, plain), !!(bk(cfg).token && cfg.webAuthToken));
   return webWriteCmd(cfg, name, plain);
 }
-async function webWriteCmd(cfg, name, plain) {
+async function webWriteCmd(cfg, name, plain, post = ckPost) {
   const f = {}; for (const k in plain) f[k] = { value: plain[k] };
-  const resp = await ckPost(cfg, 'modify', { operations: [{ operationType: 'forceReplace', record: { recordType: 'RCCmd', recordName: name, fields: f } }] });
+  const resp = await post(cfg, 'modify', { operations: [{ operationType: 'forceReplace', record: { recordType: 'RCCmd', recordName: name, fields: f } }] });
   const bad = resp.records && resp.records[0] && resp.records[0].serverErrorCode;   // per-record errors arrive inside a 200
   if (bad) throw new Error(`CloudKit ${bad}: ${((resp.records[0].reason) || '').slice(0, 80)}`);
   return resp;
@@ -274,6 +336,11 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   }, []);
   // a single place that both shows the user the status AND records it in the log
   const fail = useCallback((msg) => { setStatus(String(msg)); pushLog('error', msg); }, [pushLog]);
+  useEffect(() => {
+    onRouteFallback((m) => pushLog('info', 'web route is not answering (' + m + ') — using the phone\'s own iCloud connection for a minute'));
+    pushLog('info', canSigned() ? 'iCloud route: web (signed)' : seed ? 'iCloud route: phone (this build cannot sign)' : 'iCloud route: phone (no signing key in this build)');
+    return () => onRouteFallback(null);
+  }, [pushLog]);
   useEffect(() => {
     onBackupPath((m) => pushLog('info', 'native iCloud is not answering (' + m + ') — using the backup path for a minute'));
     return () => onBackupPath(null);
