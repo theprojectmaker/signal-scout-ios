@@ -20,7 +20,7 @@ import Constants from 'expo-constants';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTheme } from '../../components/theme';
 import { tabBarBase } from '../../components/tabBarStyle';
-import { useICloudRemote, newRoom, lookupHosts } from '../../components/icloudClient';
+import { useICloudRemote, newRoom, lookupHosts, backupPath } from '../../components/icloudClient';
 import { hasAssetTest, nativeAssetWriteTest, nativeStringWriteTest } from '../../components/icloudNative';
 import { sha256Hex, PIN_SALT } from '../../components/sha256';
 import TurboCanvas from '../../components/TurboCanvas';
@@ -787,7 +787,7 @@ export default function ICloudRemoteScreen() {
     const cloudOk = hbOkAtRef.current && now - hbOkAtRef.current < 13000;
     rows.push(!hbOkAtRef.current && !hbErr
       ? { k: 'cloud', c: AMBER, label: isPhone ? 'iCloud from this iPhone' : 'iCloud from this iPad', text: 'Checking…' }
-      : cloudOk ? { k: 'cloud', c: GREEN, label: isPhone ? 'iCloud from this iPhone' : 'iCloud from this iPad', text: 'Connected' }
+      : cloudOk ? { k: 'cloud', c: GREEN, label: isPhone ? 'iCloud from this iPhone' : 'iCloud from this iPad', text: backupPath().active ? (r.cfg.webAuthToken ? 'Connected · backup path' : 'Connected · backup path (picture only)') : 'Connected' }
       : { k: 'cloud', c: RED, label: isPhone ? 'iCloud from this iPhone' : 'iCloud from this iPad', text: hbErr ? `Not reachable · ${hbErr}` : 'Not answering' });
     const hb = sessHb, hbAge = hb ? now - hb.at : Infinity;
     const pcUp = !!hb && hbAge < 50000;

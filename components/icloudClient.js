@@ -60,6 +60,30 @@ async function ckPost(cfg, op, body, timeoutMs = 12000) {
 //   frame    = ONE record  frame-<ROOM>, overwritten in place by the PC → we just look it up
 //   commands = a ring of 16 records cmd-<ROOM>-0..15; we overwrite slot (seq % 16) → the PC looks them all up
 // The PC runs a command only if its seq is newer than the last it ran, so a command can never replay.
+// BACKUP PATH (2026-12-14). The native iCloud connection has twice stopped answering while Apple's web API on the
+// same device kept working. After three native failures in a row: cancel whatever is stuck, and for the next minute
+// send the same request over the web API instead (reads need only the app's API token; writes also need the Apple
+// web sign-in, so without one the picture comes back but clicks wait for the native path). Then try native again.
+const nat = { fails: 0, webUntil: 0, lastReset: 0, webOkAt: 0, notify: null };
+export const backupPath = () => ({ active: Date.now() < nat.webUntil, okAt: nat.webOkAt });
+export const onBackupPath = (fn) => { nat.notify = fn; };
+async function viaNative(nativeFn, webFn, canWeb) {
+  if (canWeb && Date.now() < nat.webUntil) {
+    try { const r = await webFn(); nat.webOkAt = Date.now(); return r; }
+    catch (e) { nat.webUntil = 0; }                       // backup failed too: go straight back to native
+  } else if (canWeb && nat.webUntil) { nat.webUntil = 0; nat.fails = 2; }   // minute is up: one native failure sends us back
+  try { const r = await nativeFn(); nat.fails = 0; return r; }
+  catch (e) {
+    nat.fails++;
+    if (nat.fails < 3) throw e;
+    const now = Date.now();
+    if (now - nat.lastReset > 15000) { nat.lastReset = now; nativeReset(); }
+    if (!canWeb) throw e;
+    nat.fails = 0; nat.webUntil = now + 60000;
+    if (nat.notify) nat.notify(String((e && e.message) || e));
+    const r = await webFn(); nat.webOkAt = Date.now(); return r;
+  }
+}
 const SLOTS = 16;
 const ORDERED = new Set(['click', 'dblclick', 'rightclick', 'down', 'up', 'type', 'key']);
 const slotName = (room, seq) => `cmd-${room}-${seq % SLOTS}`;
@@ -89,20 +113,29 @@ const normWebFrame = (rec) => {
 // new ring-writing bridge (8 fresh frames) or an old single-record one (just the legacy frame).
 async function backendRingFrames(cfg) {
   const names = [...ringNames(cfg.room), frameName(cfg.room)];
-  if (hasNativeCK) {
+  const web = async () => {
+    const resp = await ckPost(cfg, 'lookup', { records: names.map((n) => ({ recordName: n })) });
+    return (resp.records || []).map(normWebFrame).filter(Boolean).sort((a, b) => b.ts - a.ts);
+  };
+  if (!hasNativeCK) return web();
+  return viaNative(async () => {
     const recs = await nativeGet(names);                          // missing slots are simply omitted
     return (recs || []).map(normNativeFrame).filter(Boolean).sort((a, b) => b.ts - a.ts);
-  }
-  const resp = await ckPost(cfg, 'lookup', { records: names.map((n) => ({ recordName: n })) });
-  return (resp.records || []).map(normWebFrame).filter(Boolean).sort((a, b) => b.ts - a.ts);
+  }, web, !!cfg.token);
 }
 // Look records up by name (native or web) and return plain {name, ts, seq, w, h, jpeg} objects. Used by Turbo,
 // which polls tiny index records and then downloads only the payload records that changed.
 async function backendLookup(cfg, names) {
-  if (hasNativeCK) {
+  if (hasNativeCK) return viaNative(() => nativeLookup(names), () => webLookup(cfg, names), !!cfg.token);
+  return webLookup(cfg, names);
+}
+async function nativeLookup(names) {
+  {
     const recs = await nativeGet(names);
     return (recs || []).map((r) => ({ name: r.recordName, ts: Number(r.ts) || 0, seq: Number(r.seq) || 0, w: Number(r.w) || 0, h: Number(r.h) || 0, jpeg: r.jpeg, mod: Number(r._modified) || 0 }));
   }
+}
+async function webLookup(cfg, names) {
   const resp = await ckPost(cfg, 'lookup', { records: names.map((n) => ({ recordName: n })) });
   return (resp.records || []).filter((rec) => rec && rec.fields).map((rec) => {
     const v = (k) => (rec.fields[k] ? rec.fields[k].value : undefined);
@@ -111,7 +144,10 @@ async function backendLookup(cfg, names) {
 }
 async function backendWriteCmd(cfg, plain) {
   const name = slotName(cfg.room, plain.seq);
-  if (hasNativeCK) return nativePut('RCCmd', name, plain);
+  if (hasNativeCK) return viaNative(() => nativePut('RCCmd', name, plain), () => webWriteCmd(cfg, name, plain), !!(cfg.token && cfg.webAuthToken));
+  return webWriteCmd(cfg, name, plain);
+}
+async function webWriteCmd(cfg, name, plain) {
   const f = {}; for (const k in plain) f[k] = { value: plain[k] };
   const resp = await ckPost(cfg, 'modify', { operations: [{ operationType: 'forceReplace', record: { recordType: 'RCCmd', recordName: name, fields: f } }] });
   const bad = resp.records && resp.records[0] && resp.records[0].serverErrorCode;   // per-record errors arrive inside a 200
@@ -234,6 +270,10 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   }, []);
   // a single place that both shows the user the status AND records it in the log
   const fail = useCallback((msg) => { setStatus(String(msg)); pushLog('error', msg); }, [pushLog]);
+  useEffect(() => {
+    onBackupPath((m) => pushLog('info', 'native iCloud is not answering (' + m + ') — using the backup path for a minute'));
+    return () => onBackupPath(null);
+  }, [pushLog]);
 
   // ---- make reopen feel continuous (iOS can't stream while the app is closed) ----
   // Keep the newest frame and persist it (throttled) so a relaunch shows the last screen instantly;
