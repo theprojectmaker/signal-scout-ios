@@ -67,6 +67,10 @@ async function ckPost(cfg, op, body, timeoutMs = 12000) {
 const nat = { fails: 0, webUntil: 0, lastReset: 0, webOkAt: 0, notify: null };
 export const backupPath = () => ({ active: Date.now() < nat.webUntil, okAt: nat.webOkAt });
 export const onBackupPath = (fn) => { nat.notify = fn; };
+// An installed build always talks to the PRODUCTION database natively, whatever the Settings switch says, so the
+// backup must use production too (a log showed "env development" on a device: the backup would have read an empty
+// database and shown nothing).
+const bk = (cfg) => ({ ...cfg, env: 'production', token: tokenForEnv('production') || cfg.token });
 async function viaNative(nativeFn, webFn, canWeb) {
   if (canWeb && Date.now() < nat.webUntil) {
     try { const r = await webFn(); nat.webOkAt = Date.now(); return r; }
@@ -114,19 +118,19 @@ const normWebFrame = (rec) => {
 async function backendRingFrames(cfg) {
   const names = [...ringNames(cfg.room), frameName(cfg.room)];
   const web = async () => {
-    const resp = await ckPost(cfg, 'lookup', { records: names.map((n) => ({ recordName: n })) });
+    const resp = await ckPost(hasNativeCK ? bk(cfg) : cfg, 'lookup', { records: names.map((n) => ({ recordName: n })) });
     return (resp.records || []).map(normWebFrame).filter(Boolean).sort((a, b) => b.ts - a.ts);
   };
   if (!hasNativeCK) return web();
   return viaNative(async () => {
     const recs = await nativeGet(names);                          // missing slots are simply omitted
     return (recs || []).map(normNativeFrame).filter(Boolean).sort((a, b) => b.ts - a.ts);
-  }, web, !!cfg.token);
+  }, web, !!bk(cfg).token);
 }
 // Look records up by name (native or web) and return plain {name, ts, seq, w, h, jpeg} objects. Used by Turbo,
 // which polls tiny index records and then downloads only the payload records that changed.
 async function backendLookup(cfg, names) {
-  if (hasNativeCK) return viaNative(() => nativeLookup(names), () => webLookup(cfg, names), !!cfg.token);
+  if (hasNativeCK) return viaNative(() => nativeLookup(names), () => webLookup(bk(cfg), names), !!bk(cfg).token);
   return webLookup(cfg, names);
 }
 async function nativeLookup(names) {
@@ -144,7 +148,7 @@ async function webLookup(cfg, names) {
 }
 async function backendWriteCmd(cfg, plain) {
   const name = slotName(cfg.room, plain.seq);
-  if (hasNativeCK) return viaNative(() => nativePut('RCCmd', name, plain), () => webWriteCmd(cfg, name, plain), !!(cfg.token && cfg.webAuthToken));
+  if (hasNativeCK) return viaNative(() => nativePut('RCCmd', name, plain), () => webWriteCmd(bk(cfg), name, plain), !!(bk(cfg).token && cfg.webAuthToken));
   return webWriteCmd(cfg, name, plain);
 }
 async function webWriteCmd(cfg, name, plain) {
