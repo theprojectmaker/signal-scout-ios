@@ -26,12 +26,12 @@ public class CloudKitRcModule: Module {
   // 2026-12-14: on some restricted Wi-Fi the first route to iCloud is slow or blocked and a request only gets
   // through after CloudKit has had time to fall back. A few-second limit cut every attempt short there, so the
   // app said "can't reach iCloud" while everything else on the same iPad worked. When a request fails for a
-  // network reason the limit now opens up to 40 seconds for the next ten minutes.
+  // network reason the limit now opens up to 15 seconds (40 let a stuck request block everything for 40s) for the next ten minutes.
   private var slowUntil = Date.distantPast
   private func fastConfig(_ seconds: TimeInterval) -> CKOperation.Configuration {
     let cfg = CKOperation.Configuration()
     cfg.qualityOfService = .userInitiated
-    let limit = Date() < slowUntil ? max(seconds, 40) : seconds
+    let limit = Date() < slowUntil ? max(seconds, 15) : seconds
     cfg.timeoutIntervalForRequest = limit
     cfg.timeoutIntervalForResource = limit
     return cfg

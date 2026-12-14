@@ -813,7 +813,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     pushLog('info', 'restarting the stream (' + why + ')');
     // requests frozen with the app block everything queued behind them: clear them out first (not on every
     // watchdog kick, or a slow network would never get one request finished)
-    if (hasNativeCK && (force || why === 'app reopened' || now - lastResetRef.current > 30000)) {
+    if (hasNativeCK && (force || why === 'app reopened' || now - lastResetRef.current > 10000)) {
       lastResetRef.current = now;
       nativeReset().then((n) => { if (n) pushLog('info', 'cleared ' + n + ' stuck iCloud request(s)'); });
     }
