@@ -18,11 +18,11 @@ function withTimeout(p, ms, what) {
 }
 // create-or-overwrite one record with a client-chosen name
 export async function nativePut(recordType, recordName, fields) {
-  return withTimeout(CloudKitRc.putRecord(recordType, recordName, JSON.stringify(fields)), 10000, 'iCloud write');
+  return withTimeout(CloudKitRc.putRecord(recordType, recordName, JSON.stringify(fields)), 45000, 'iCloud write');
 }
 // fetch records by name in one request; returns only the ones that exist
 export async function nativeGet(names) {
-  const s = await withTimeout(CloudKitRc.getRecords(names), 14000, 'iCloud read');
+  const s = await withTimeout(CloudKitRc.getRecords(names), 45000, 'iCloud read');
   try { return JSON.parse(s) || []; } catch (e) { return []; }
 }
 
@@ -51,11 +51,11 @@ export const hasContainer2 = !!CloudKitRc
   && typeof CloudKitRc.putRecordTo === 'function';
 
 export async function nativeGetFrom(containerId, names) {
-  const s = await withTimeout(CloudKitRc.getRecordsFrom(containerId, names), 14000, 'iCloud read');
+  const s = await withTimeout(CloudKitRc.getRecordsFrom(containerId, names), 45000, 'iCloud read');
   try { return JSON.parse(s) || []; } catch (e) { return []; }
 }
 export async function nativePutTo(containerId, recordType, recordName, fields) {
-  return withTimeout(CloudKitRc.putRecordTo(containerId, recordType, recordName, JSON.stringify(fields)), 10000, 'iCloud write');
+  return withTimeout(CloudKitRc.putRecordTo(containerId, recordType, recordName, JSON.stringify(fields)), 45000, 'iCloud write');
 }
 
 // my own "HQ video" container id, for the parallel 2026-11-30 experiment — reuses the hasContainer2/

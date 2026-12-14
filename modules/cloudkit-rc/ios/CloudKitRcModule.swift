@@ -22,12 +22,27 @@ public class CloudKitRcModule: Module {
   // priority. One request caught by the app going to the background then never finished, so the picture loop
   // waiting on it froze for good ("Live (23s)" and climbing). Every live-path operation now runs at interactive
   // priority and gives up after a few seconds, so the caller can simply try again.
+  //
+  // 2026-12-14: on some restricted Wi-Fi the first route to iCloud is slow or blocked and a request only gets
+  // through after CloudKit has had time to fall back. A few-second limit cut every attempt short there, so the
+  // app said "can't reach iCloud" while everything else on the same iPad worked. When a request fails for a
+  // network reason the limit now opens up to 40 seconds for the next ten minutes.
+  private var slowUntil = Date.distantPast
   private func fastConfig(_ seconds: TimeInterval) -> CKOperation.Configuration {
     let cfg = CKOperation.Configuration()
     cfg.qualityOfService = .userInitiated
-    cfg.timeoutIntervalForRequest = seconds
-    cfg.timeoutIntervalForResource = seconds
+    let limit = Date() < slowUntil ? max(seconds, 40) : seconds
+    cfg.timeoutIntervalForRequest = limit
+    cfg.timeoutIntervalForResource = limit
     return cfg
+  }
+  private func noteFailure(_ error: Error) {
+    let ns = error as NSError
+    let code = (error as? CKError)?.code
+    let network = code == .networkFailure || code == .networkUnavailable || code == .serviceUnavailable
+      || code == .requestRateLimited || code == .operationCancelled
+      || ns.domain == NSURLErrorDomain || ns.localizedDescription.lowercased().contains("timed out")
+    if network { slowUntil = Date().addingTimeInterval(600) }
   }
 
   public func definition() -> ModuleDefinition {
@@ -111,6 +126,7 @@ public class CloudKitRcModule: Module {
         case .success:
           promise.resolve(recordName)
         case .failure(let error):
+          self.noteFailure(error)
           promise.reject("ERR_CK_PUT", error.localizedDescription)
         }
       }
@@ -142,6 +158,7 @@ public class CloudKitRcModule: Module {
           // some names not existing surfaces as a partial failure — that's expected, not an error
           let partial = (error as? CKError)?.code == .partialFailure
           if !partial {
+            self.noteFailure(error)
             promise.reject("ERR_CK_GET", error.localizedDescription)
             return
           }
