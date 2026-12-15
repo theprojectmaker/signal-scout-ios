@@ -138,11 +138,14 @@ export default function ICloudRemoteScreen() {
   const [mode, setMode] = useState('turbo');         // computer | turbo | video | hybrid | super | web
   const [webVideoOn, setWebVideoOn] = useState(false);
   const inSession = phase === 'session';
-  const r = useICloudRemote(mode === 'web' ? 'WEB' : null, inSession, mode === 'turbo', mode === 'video' || mode === 'hybrid' || (mode === 'web' && webVideoOn), mode === 'hybrid', mode === 'super');
+  // Super has its own iCloud container that only the phone's own connection can reach. On the signed web route it runs
+  // on the normal video channel instead, so picking it always gives a picture.
+  const superWeb = mode === 'super' && routeInfo().signed;
+  const r = useICloudRemote(mode === 'web' ? 'WEB' : null, inSession, mode === 'turbo', mode === 'video' || superWeb || mode === 'hybrid' || (mode === 'web' && webVideoOn), mode === 'hybrid', mode === 'super' && !superWeb);
   const isTurbo = mode === 'turbo';
   const isHybrid = mode === 'hybrid';
-  const isSuper = mode === 'super';
-  const isVideo = mode === 'video' || isHybrid;
+  const isSuper = mode === 'super' && !superWeb;
+  const isVideo = mode === 'video' || superWeb || isHybrid;
   const webVid = mode === 'web' && webVideoOn;
   const usingVideo = isVideo || webVid || isSuper;
   const [vidPlaying, setVidPlaying] = useState(false);
@@ -729,7 +732,7 @@ export default function ICloudRemoteScreen() {
 
   // ---------- status ----------
   const needsSetup = !r.cfg.container || !r.cfg.room || (!r.native && !r.cfg.token);
-  const errish = /error|fail|401|403|AUTHENTICATION|unauthenticated|CloudKit \d/i.test(r.status || '');
+  const errish = /error|fail|401|403|AUTHENTICATION|unauthenticated|CloudKit \d|No answer from|iCloud is busy|refused/i.test(r.status || '');
   const turboLive = isTurbo && !!(r.turboView && r.turboView.base);
   const cachedOnly = !!(r.frame && r.frame.cached) && !turboLive && !usingVideo;
   const activeVideoInfo = isSuper ? r.superInfo : r.videoInfo;

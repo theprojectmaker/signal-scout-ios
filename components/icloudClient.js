@@ -126,22 +126,38 @@ async function ckSigned(op, body, timeoutMs = 15000) {
     throw e;
   } finally { clearTimeout(timer); }
 }
-const signedPost = (cfg, op, body) => ckSigned(op, body);
-// Signed route first; after three failures in a row, the phone's own connection for a minute.
-const sg = { fails: 0, nativeUntil: 0, okAt: 0, notify: null };
-async function viaSigned(signedFn, nativeFn) {
+// Short limits so one lost request can't freeze anything: small lookups 5s, picture downloads 10s, writes 5s.
+const signedPost = (cfg, op, body) => ckSigned(op, body, op === 'lookup' && (body.records || []).some((r) => /-p\d+$|^frame-/.test(r.recordName)) ? 10000 : 5000);
+// The signed route stays in use through dropouts; its callers simply ask again. The phone's own connection is only
+// taken after 8s with NO answer from the signed route, and only once a quick test READ on it has worked: on a Wi-Fi
+// that blocks it, every request there hangs ~20s, which used to turn a 2s dropout into a 27s freeze (2026-12-15).
+// Commands never probe it: a write stuck in iOS could reach the PC long after you tapped.
+const sg = { okAt: 0, failSince: 0, nativeUntil: 0, nativeBadAt: 0, probing: false, notify: null };
+const within = (p, ms) => new Promise((res, rej) => { const t = setTimeout(() => rej(new Error('iCloud read timed out')), ms); p.then((v) => { clearTimeout(t); res(v); }, (e) => { clearTimeout(t); rej(e); }); });
+async function viaSigned(signedFn, nativeFn, isWrite = false) {
   if (hasNativeCK && Date.now() < sg.nativeUntil) {
-    try { return await nativeFn(); } catch (e) { sg.nativeUntil = 0; }
+    try { return await within(nativeFn(), 6000); } catch (e) { sg.nativeUntil = 0; sg.nativeBadAt = Date.now(); if (isWrite) throw e; }
   }
-  try { const r = await signedFn(); sg.fails = 0; sg.okAt = Date.now(); return r; }
+  try { const r = await signedFn(); sg.failSince = 0; sg.okAt = Date.now(); return r; }
   catch (e) {
-    sg.fails++;
-    if (!hasNativeCK || sg.fails < 3) throw e;
-    sg.fails = 0; sg.nativeUntil = Date.now() + 60000;
-    if (sg.notify) sg.notify(String((e && e.message) || e));
-    return nativeFn();
+    const now = Date.now();
+    if (!sg.failSince) sg.failSince = now;
+    if (isWrite || !hasNativeCK || sg.probing || now - sg.failSince < 8000 || now - sg.okAt < 8000 || now - sg.nativeBadAt < 60000) throw e;
+    sg.probing = true;
+    try { const r = await within(nativeFn(), 5000); sg.nativeUntil = Date.now() + 60000; if (sg.notify) sg.notify(String((e && e.message) || e)); return r; }
+    catch (e2) { sg.nativeBadAt = Date.now(); throw e; }
+    finally { sg.probing = false; }
   }
 }
+// What the user sees instead of Apple's raw error text (the log keeps the raw one).
+export function plainError(e) {
+  const m = String((e && e.message) || e || '');
+  if (/network request failed|timed out|did not answer|CKErrorDomain|ERR_CK|abort|fetch failed|offline/i.test(m)) return 'No answer from iCloud, still trying';
+  if (/TRY_AGAIN|THROTTL|\b(429|500|502|503|504)\b/i.test(m)) return 'iCloud is busy, still trying';
+  if (/\b401\b|AUTHENTICATION/i.test(m)) return 'iCloud refused the key. Check the date and time on this device';
+  return m;
+}
+const NO_RETRY = /could not sign|BAD_REQUEST|ACCESS_DENIED|too many newer/i;
 export const routeInfo = () => ({ signed: canSigned(), signedOk: canSigned() && Date.now() - sg.okAt < 15000, onNative: Date.now() < sg.nativeUntil });
 export const onRouteFallback = (fn) => { sg.notify = fn; };
 const SLOTS = 16;
@@ -209,7 +225,7 @@ async function webLookup(cfg, names, post = ckPost) {
 }
 async function backendWriteCmd(cfg, plain) {
   const name = slotName(cfg.room, plain.seq);
-  if (canSigned()) return viaSigned(() => webWriteCmd(cfg, name, plain, signedPost), () => nativePut('RCCmd', name, plain));
+  if (canSigned()) return viaSigned(() => webWriteCmd(cfg, name, plain, signedPost), () => nativePut('RCCmd', name, plain), true);
   if (hasNativeCK) return viaNative(() => nativePut('RCCmd', name, plain), () => webWriteCmd(bk(cfg), name, plain), !!(bk(cfg).token && cfg.webAuthToken));
   return webWriteCmd(cfg, name, plain);
 }
@@ -335,7 +351,13 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     }).catch(() => {});
   }, []);
   // a single place that both shows the user the status AND records it in the log
-  const fail = useCallback((msg) => { setStatus(String(msg)); pushLog('error', msg); }, [pushLog]);
+  const failLogRef = useRef({ m: '', at: 0 });
+  const fail = useCallback((msg) => {
+    setStatus(plainError(msg));
+    const m = String(msg), now = Date.now();                       // several readers hit the same dropout at once: log it once
+    if (failLogRef.current.m === m && now - failLogRef.current.at < 10000) return;
+    failLogRef.current = { m, at: now }; pushLog('error', m);
+  }, [pushLog]);
   useEffect(() => {
     onRouteFallback((m) => pushLog('info', 'web route is not answering (' + m + ') — using the phone\'s own iCloud connection for a minute'));
     pushLog('info', canSigned() ? 'iCloud route: web (signed)' : seed ? 'iCloud route: phone (this build cannot sign)' : 'iCloud route: phone (no signing key in this build)');
@@ -358,6 +380,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
   const lastKickRef = useRef(0);
   const lastAskRef = useRef(0);    // last time we re-asked the PC for a first picture
   const connectAtRef = useRef(0);
+  const retryingRef = useRef(0);   // clicks/keys currently being re-sent after a failed write
   const orderRef = useRef(Promise.resolve());   // clicks/keys/typing are written one after another so they can't overtake each other
   const [stalled, setStalled] = useState(false);
   const persistFrame = useCallback((fr, force) => {
@@ -839,6 +862,8 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       setStatus('Set up iCloud first');
       return { ok: false, seq: 0, error: 'Set up iCloud first' };
     }
+    // while a click or key is being re-sent, passing cursor positions and keepalives wait: they would reuse its slot
+    if (retryingRef.current && ((kind === 'move' && !extra.final) || kind === 'shot' || kind === 'wheel')) return { ok: true, seq: seqRef.current, skipped: true };
     const seq = ++seqRef.current;
     const plain = {
       room: cfg.room, seq, kind,
@@ -847,11 +872,23 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     };
     try {
       const write = async () => {
-        try { await backendWriteCmd(cfg, plain); }
+        try { await backendWriteCmd(cfg, plain); return; }
         catch (e) {
           if (kind === 'move' && !extra.final) throw e;       // a passing cursor position isn't worth a retry
-          await new Promise((res) => setTimeout(res, 150));
-          await backendWriteCmd(cfg, { ...plain, ts: Date.now() });   // one retry (same seq → the PC can never run it twice)
+          if (NO_RETRY.test(String(e.message || e))) throw e;
+          // Re-send until it lands, for up to 10s (older than that, a tap shouldn't fire). Same seq and slot every
+          // time, so the PC can never run it twice even when only Apple's answer was lost.
+          const t0 = Date.now(); let last = e, wait = 200;
+          retryingRef.current++;
+          try {
+            while (Date.now() - t0 < 10000) {
+              await new Promise((res) => setTimeout(res, wait)); wait = Math.min(1000, wait * 1.6);
+              if (seqRef.current - seq >= SLOTS) throw new Error('too many newer commands');   // its slot belongs to a newer one now
+              try { await backendWriteCmd(cfg, { ...plain, ts: Date.now() }); return; }
+              catch (e2) { last = e2; if (NO_RETRY.test(String(e2.message || e2))) break; }
+            }
+            throw last;
+          } finally { retryingRef.current--; }
         }
       };
       if (ORDERED.has(kind)) { const pr = orderRef.current.then(write); orderRef.current = pr.catch(() => {}); await pr; }
@@ -861,10 +898,11 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       return { ok: true, seq };
     } catch (e) {
       const m = String(e.message || e);
-      setStatus(m);
-      pushLog('error', `${kind} failed: ${m}`);
+      const quiet = kind === 'move' || kind === 'shot' || kind === 'wheel';   // replaced by the next one anyway
+      if (!quiet) setStatus(plainError(m));
+      pushLog(quiet ? 'info' : 'error', `${kind} failed: ${m}`);
       if (!hasNativeCK && !cfgRef.current.webAuthToken && /AUTHENTICATION_REQUIRED|authentication|unauthenticated|\b401\b|\b421\b/i.test(m)) beginSignIn();
-      return { ok: false, seq, error: m };
+      return { ok: false, seq, error: plainError(m).replace(', still trying', '') };
     }
   }, [burstFrames, beginSignIn, pushLog]);
   useEffect(() => { sendCmdRef.current = sendCmd; }, [sendCmd]);
@@ -914,7 +952,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     const c = { ...cfgRef.current, room: activeRoomRef.current || cfgRef.current.room };
     setConnected(true); setStatus('connecting…');
     const kind = videoRef.current ? 'VIDEO' : turboRef.current ? 'TURBO' : 'classic';
-    pushLog('info', `connecting · ${kind} · ${hasNativeCK ? 'native' : 'web'} · env ${c.env} · room ${c.room}`);
+    pushLog('info', `connecting · ${kind} · ${canSigned() ? 'web route' : hasNativeCK ? 'native' : 'web'} · env ${c.env} · room ${c.room}`);
     if (videoRef.current) {
       if (hybridRef.current) { sendCmd('turbo', { text: 'ov' }); sendCmd('tq', { text: String(c.turboQ || 0) }); }   // Hybrid: sharp-stills overlay first…
       sendCmd('video', { text: 'on' });                        // ask the PC for the H.264 encoder

@@ -72,6 +72,11 @@ jobs:
           if [ -z "$RC_SEED" ]; then echo "::warning::No RC_SEED secret: this build uses the phone's own iCloud connection only"; exit 0; fi
           node -e "const s=JSON.parse(process.env.RC_SEED); if(!s.keyId||!s.d||!s.container) throw new Error('RC_SEED is missing keyId/d/container'); require('fs').writeFileSync('components/rcSeed.js', '// Written by the build pipeline for this build only.\nexport const RC_SEED = ' + JSON.stringify(process.env.RC_SEED) + ';\n'); console.log('signing key written for container ' + s.container)"
 
+      - name: Check iCloud accepts the app's signature
+        env:
+          RC_SEED: ${{ secrets.RC_SEED }}
+        run: if [ -n "$RC_SEED" ]; then swift scripts/check-signing.swift; fi
+
       - name: Apply native patches (expo-nearby-connections fix)
         run: npx --yes patch-package
 
