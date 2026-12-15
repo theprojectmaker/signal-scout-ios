@@ -6,7 +6,7 @@
 import React, { useRef, useState, useCallback, useEffect } from 'react';
 import {
   View, Text, Pressable, TextInput, ScrollView, StyleSheet, Image, PanResponder, Modal, Keyboard, Switch,
-  KeyboardAvoidingView, Platform, ActivityIndicator, useWindowDimensions, Animated, Easing, useColorScheme,
+  KeyboardAvoidingView, Platform, ActivityIndicator, useWindowDimensions, Dimensions, Animated, Easing, useColorScheme,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
@@ -23,6 +23,7 @@ import { tabBarBase } from '../../components/tabBarStyle';
 import { useICloudRemote, newRoom, lookupHosts, backupPath, routeInfo } from '../../components/icloudClient';
 import { hasAssetTest, nativeAssetWriteTest, nativeStringWriteTest } from '../../components/icloudNative';
 import { sha256Hex, PIN_SALT } from '../../components/sha256';
+import { keyboardFit } from '../../components/keyboardFit';
 import TurboCanvas from '../../components/TurboCanvas';
 import VideoCanvas from '../../components/VideoCanvas';
 
@@ -675,6 +676,7 @@ export default function ICloudRemoteScreen() {
   const kbRef = useRef(null);
   const [kbActive, setKbActive] = useState(false);
   const [kbHeight, setKbHeight] = useState(0);
+  const floatTold = useRef(false);
   const [kbVal, setKbVal] = useState(SENT_A);
   const sentRef = useRef(SENT_A);
   const typeBuf = useRef('');
@@ -685,9 +687,21 @@ export default function ICloudRemoteScreen() {
   useEffect(() => {
     const showEv = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
     const hideEv = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const a = Keyboard.addListener(showEv, (e) => setKbHeight(e.endCoordinates ? e.endCoordinates.height : 0));
-    const b = Keyboard.addListener(hideEv, () => { setKbHeight(0); setKbActive(false); });
-    return () => { a.remove(); b.remove(); };
+    // Only a docked keyboard (full width, touching the bottom edge) pushes the bars up. The iPad's small floating
+    // keyboard covers nothing in particular; lifting by its height left the typing bar stranded mid-screen.
+    const onFrame = (e) => {
+      const k = e && e.endCoordinates; if (!k) return;
+      if (Platform.OS !== 'ios') { setKbHeight(k.height || 0); return; }
+      const f = keyboardFit(k, Dimensions.get('window'));
+      setKbHeight(f.lift);
+      if (f.floating && !floatTold.current) { floatTold.current = true; showToast('Keyboard is floating. Spread two fingers on it to put it back at the bottom', 'wait'); }
+    };
+    const a = Keyboard.addListener(showEv, onFrame);
+    // Floating the iPad keyboard also reports "hide" while you are still typing, so on iOS the key row closes when the
+    // typing field loses focus instead.
+    const b = Keyboard.addListener(hideEv, () => { setKbHeight(0); if (Platform.OS !== 'ios') setKbActive(false); });
+    const c = Platform.OS === 'ios' ? Keyboard.addListener('keyboardWillChangeFrame', onFrame) : null;
+    return () => { a.remove(); b.remove(); if (c) c.remove(); };
   }, []);
   const resetKb = () => { const n = sentRef.current === SENT_A ? SENT_B : SENT_A; sentRef.current = n; setKbVal(n); };
   const flushTyping = useCallback(() => {
@@ -720,6 +734,7 @@ export default function ICloudRemoteScreen() {
       const ch = added[0].toUpperCase();
       if (/^[A-Z0-9]$/.test(ch)) { sendKeyNow(ch, comboName(m, ch)); return; }
     }
+    if (m.shift) { added = added[0].toUpperCase() + added.slice(1); setMods((x) => ({ ...x, shift: false })); }
     typeBuf.current += added;
     clearTimeout(typeTimer.current);
     typeTimer.current = setTimeout(flushTyping, 140);      // a quick burst of keys goes as one write
@@ -1107,11 +1122,12 @@ export default function ICloudRemoteScreen() {
       <TextInput
         ref={kbRef} value={kbVal} onChangeText={onKbText}
         onSubmitEditing={() => sendKeyNow('ENTER', 'Enter')} blurOnSubmit={false}
+        onBlur={() => { if (Platform.OS === 'ios') { flushTyping(); setKbActive(false); } }}
         autoCapitalize="none" autoCorrect={false} spellCheck={false} autoComplete="off" keyboardAppearance="dark"
         style={s.hiddenInput} caretHidden contextMenuHidden
       />
       {kbActive ? (
-        <View style={[s.keyRow, { bottom: Platform.OS === 'ios' ? kbHeight : 0, paddingRight: insets.right + 6, paddingLeft: insets.left + 6 }]}>
+        <View style={[s.keyRow, { bottom: Platform.OS === 'ios' ? kbHeight : 0, paddingBottom: Platform.OS === 'ios' && !kbHeight ? insets.bottom + 6 : 6, paddingRight: insets.right + 6, paddingLeft: insets.left + 6 }]}>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="always" contentContainerStyle={s.keyRowInner}>
             <KeyChip s={s} label="Esc" onPress={() => sendKeyNow('ESC', 'Esc')} />
             <KeyChip s={s} label="Tab" onPress={() => sendKeyNow('TAB', 'Tab')} />
