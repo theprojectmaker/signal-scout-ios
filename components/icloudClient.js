@@ -182,6 +182,7 @@ const NO_RETRY = /could not sign|BAD_REQUEST|ACCESS_DENIED|too many newer/i;
 export const routeInfo = () => ({ signed: canSigned(), signedOk: canSigned() && Date.now() - sg.okAt < 15000, onNative: Date.now() < sg.nativeUntil });
 export const onRouteFallback = (fn) => { sg.notify = fn; };
 const SLOTS = 16;
+const TYPE_PIECE = 40;
 const ORDERED = new Set(['click', 'dblclick', 'rightclick', 'down', 'up', 'type', 'key']);
 const slotName = (room, seq) => `cmd-${room}-${seq % SLOTS}`;
 const frameName = (room) => `frame-${room}`;                       // legacy single frame record (back-compat)
@@ -883,9 +884,26 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
       setStatus('Set up iCloud first');
       return { ok: false, seq: 0, error: 'Set up iCloud first' };
     }
+    // Long text goes as short pieces, one after another at about the speed the PC types. In one piece, a PC agent from
+    // before 2026-12-17 gave up after 2 s and typed it a second time on top of the first: jumbled letters.
+    // (Text with characters a US keyboard lacks is pasted by the PC in one go, so it stays whole.)
+    if (kind === 'type' && !extra.piece && String(extra.text || '').length > TYPE_PIECE && /^[\x00-\x7f]*$/.test(extra.text)) {
+      const job = orderRef.current.then(async () => {
+        let r = { ok: true, seq: seqRef.current };
+        for (let i = 0; i < extra.text.length; i += TYPE_PIECE) {
+          const text = extra.text.slice(i, i + TYPE_PIECE);
+          r = await sendCmdRef.current(kind, { ...extra, text, piece: true });
+          if (!r.ok) return r;                                 // stop here: a gap in the middle is worse than a missing end
+          await new Promise((res) => setTimeout(res, text.length * 14));
+        }
+        return r;
+      });
+      orderRef.current = job.catch(() => {});
+      return job;
+    }
     // while a click or key is being re-sent, passing cursor positions and keepalives wait: they would reuse its slot
     if (retryingRef.current && ((kind === 'move' && !extra.final) || kind === 'shot' || kind === 'wheel')) return { ok: true, seq: seqRef.current, skipped: true };
-    const seq = ++seqRef.current;
+    let seq = ORDERED.has(kind) ? 0 : ++seqRef.current;      // ordered ones get their number when their turn comes
     const plain = {
       room: cfg.room, seq, kind,
       x: extra.x || 0, y: extra.y || 0, dx: extra.dx || 0, dy: extra.dy || 0,
@@ -893,6 +911,7 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
     };
     try {
       const write = async () => {
+        if (!seq) { seq = ++seqRef.current; plain.seq = seq; plain.ts = Date.now(); }
         try { await backendWriteCmd(cfg, plain); return; }
         catch (e) {
           if (kind === 'move' && !extra.final) throw e;       // a passing cursor position isn't worth a retry
@@ -912,7 +931,8 @@ export function useICloudRemote(activeRoom, enabled = true, turbo = false, video
           } finally { retryingRef.current--; }
         }
       };
-      if (ORDERED.has(kind)) { const pr = orderRef.current.then(write); orderRef.current = pr.catch(() => {}); await pr; }
+      if (extra.piece) await write();                          // already inside the ordered queue
+      else if (ORDERED.has(kind)) { const pr = orderRef.current.then(write); orderRef.current = pr.catch(() => {}); await pr; }
       else await write();
       // a plain cursor move streams several per second — don't re-fetch frames for each one
       if (kind !== 'move' || extra.final) burstFrames();
