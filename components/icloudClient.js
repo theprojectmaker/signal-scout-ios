@@ -149,6 +149,27 @@ async function viaSigned(signedFn, nativeFn, isWrite = false) {
     finally { sg.probing = false; }
   }
 }
+// The AI chat's reads and writes (aiTransport.js): the same signed route as the remote, or the phone's own iCloud
+// connection on a build that cannot sign. It does its own retrying.
+export const aiIo = {
+  get signed() { return canSigned(); },
+  ready: () => canSigned() || hasNativeCK,
+  async put(recordType, recordName, plain, timeoutMs) {
+    if (!canSigned()) return nativePut(recordType, recordName, plain);
+    const fields = {}; for (const k in plain) fields[k] = { value: plain[k] };
+    const r = await ckSigned('modify', { operations: [{ operationType: 'forceReplace', record: { recordType, recordName, fields } }] }, timeoutMs);
+    const bad = r.records && r.records[0] && r.records[0].serverErrorCode;
+    if (bad) throw new Error(`CloudKit ${bad}`);
+    return r;
+  },
+  async get(names, timeoutMs) {
+    if (!canSigned()) return nativeGet(names);
+    const r = await ckSigned('lookup', { records: names.map((n) => ({ recordName: n })) }, timeoutMs);
+    return (r.records || []).filter((x) => x && x.fields).map((x) => {
+      const o = { recordName: x.recordName }; for (const k in x.fields) o[k] = x.fields[k].value; return o;
+    });
+  },
+};
 // What the user sees instead of Apple's raw error text (the log keeps the raw one).
 export function plainError(e) {
   const m = String((e && e.message) || e || '');

@@ -62,14 +62,14 @@
       [
         "expo-image-picker",
         {
-          "photosPermission": "Signal Scout lets you pick a photo to ask the on-device AI about it. Photos stay on your device.",
-          "cameraPermission": "Signal Scout lets you take a photo to ask the on-device AI about it. Photos stay on your device."
+          "photosPermission": "Signal Scout lets you pick a photo to ask the AI about it.",
+          "cameraPermission": "Signal Scout lets you take a photo to ask the AI about it."
         }
       ],
       [
         "expo-camera",
         {
-          "cameraPermission": "Signal Scout uses the camera light for the flashlight."
+          "cameraPermission": "Slipstream uses the camera to take a photo for the AI, and its light for the flashlight."
         }
       ],
       "expo-brightness",

@@ -1,29 +1,16 @@
-// AI chat over iCloud (2026-12-01) — a text/photo/file chat that works even on the restricted
-// school Wi-Fi where only Apple hosts are reachable, because the actual AI call happens on an
-// always-on relay (the Classroom VM, not this user's PC) reached entirely through CloudKit, the
-// same container iCloud Remote already uses.
-//
-// No API key needed: the relay answers with a shared chain of already-deployed keys (Groq first,
-// then Gemini, then OpenRouter — see ai-relay.mjs), so sending works with nothing configured.
-// Settings still lets the user set a personal key (saved as a per-room AIKey record) — the relay
-// tries that FIRST if present, then falls back to the shared chain — but it's optional, never a
-// gate on sending.
-//
-//   this app  --(AIReq, + optional AIKey)-->  CloudKit public DB  <--(poll)--  ai-relay.mjs
-//   this app  <--(AIResp)--------------------  CloudKit public DB  <--(write)--  ai-relay.mjs
-//
-// No streaming — the relay polls, answers, writes the full answer once. This hook polls for
-// the matching AIResp every ~1.5s until done or timeout (~60s), surfacing a simple "Thinking…"
-// status in between. Needs a build with the native CloudKitRc module (hasNativeCK) at minimum;
-// file/photo attachments additionally need hasAiAsset (putRecordWithAsset).
+// AI chat over iCloud. The AI call happens on an always-on relay (remote-control/ai-relay.mjs, on the Classroom VM),
+// reached through CloudKit, so it works on Wi-Fi where only Apple's addresses answer. No key is needed.
+//   app --(question, photo)--> CloudKit <--(checks several times a second)-- relay --> Groq / Gemini / OpenRouter
+// How a question travels is in aiTransport.js; this file is the chat itself: messages, photos, retry, saved history.
 import { useState, useRef, useCallback, useEffect } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { hasNativeCK, nativePut, nativeGet, hasAiAsset, nativePutWithAsset } from './icloudNative';
+import { aiIo } from './icloudClient';
+import { runQuestion, historyFor, MAX_FILE_B64 } from './aiTransport';
 
 const ROOM_KEY = 'aichat.room';
 const GEMINI_KEY_STORAGE = 'aichat.geminikey';
-const POLL_MS = 1500;
-const TIMEOUT_MS = 60000;
+const MSGS_KEY = 'aichat.messages.v1';
+const KEEP = 60;
 
 function newRoomId() {
   const a = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -31,98 +18,114 @@ function newRoomId() {
   return s;
 }
 
+// A camera photo is 3-5 MB. The AI reads a 1400-pixel JPEG just as well, and that sends in a second or two.
+async function readAttachment(att) {
+  if (/^image\//i.test(att.mime || '')) {
+    const { ImageManipulator, SaveFormat } = require('expo-image-manipulator');
+    const long = Math.max(att.width || 0, att.height || 0);
+    const shrink = async (max, compress) => {
+      const ctx = ImageManipulator.manipulate(att.uri);
+      if (!long || long > max) ctx.resize(att.height > att.width ? { height: max } : { width: max });
+      const img = await ctx.renderAsync();
+      return (await img.saveAsync({ format: SaveFormat.JPEG, compress, base64: true })).base64;
+    };
+    let b64 = await shrink(1400, 0.6);
+    if (b64 && b64.length > 900000) b64 = await shrink(1100, 0.45);
+    if (!b64) throw new Error('Could not read that photo.');
+    return { b64, mime: 'image/jpeg' };
+  }
+  const FS = require('expo-file-system/legacy');
+  const b64 = await FS.readAsStringAsync(att.uri, { encoding: 'base64' });
+  if (b64.length > MAX_FILE_B64) throw new Error('That file is too big. The limit is about 4 MB.');
+  return { b64, mime: att.mime || 'application/octet-stream' };
+}
+
 export function useAiChat() {
   const [room, setRoom] = useState(null);
   const [geminiKey, setGeminiKeyState] = useState('');
-  const [keySaved, setKeySaved] = useState(false);
-  const [messages, setMessages] = useState([]); // {role:'user'|'assistant', text, imageUri, pending, error}
-  const seqRef = useRef(0);
+  const [messages, setMessages] = useState([]);   // { id, role, text, imageUri, att, pending, stage, error }
+  const msgsRef = useRef([]);
+  const loaded = useRef(false);
+  const gen = useRef(0);       // "New chat" and leaving the screen stop whatever is still waiting
+  const lastSeq = useRef(0);
+
+  const update = useCallback((fn) => {
+    msgsRef.current = fn(msgsRef.current);
+    setMessages(msgsRef.current);
+    if (loaded.current) AsyncStorage.setItem(MSGS_KEY, JSON.stringify(msgsRef.current.slice(-KEEP))).catch(() => {});
+  }, []);
+  const patch = useCallback((id, p) => update((prev) => prev.map((m) => (m.id === id ? { ...m, ...p } : m))), [update]);
+
+  const run = useCallback(async (job, id, resumeOnly) => {
+    const g = gen.current;
+    const res = await runQuestion(aiIo, job, (stage) => { if (g === gen.current) patch(id, { stage }); }, () => g !== gen.current, resumeOnly);
+    if (g !== gen.current) return;
+    patch(id, res.error ? { pending: false, error: res.error } : { pending: false, error: null, text: res.text || 'The AI sent back an empty answer. Try again.' });
+  }, [patch]);
 
   useEffect(() => {
+    let live = true;
     (async () => {
-      let r = await AsyncStorage.getItem(ROOM_KEY);
-      if (!r) { r = newRoomId(); await AsyncStorage.setItem(ROOM_KEY, r); }
+      let r = null, saved = [];
+      try {
+        r = await AsyncStorage.getItem(ROOM_KEY);
+        if (!r) { r = newRoomId(); await AsyncStorage.setItem(ROOM_KEY, r); }
+        setGeminiKeyState((await AsyncStorage.getItem(GEMINI_KEY_STORAGE)) || '');
+        saved = JSON.parse((await AsyncStorage.getItem(MSGS_KEY)) || '[]');
+      } catch (e) { if (!r) r = newRoomId(); }
+      if (!live) return;
+      loaded.current = true;
+      // a question still open when the app was closed: pick its answer up if it was sent a moment ago
+      update(() => saved.map((m) => (m.pending && Date.now() - m.seq > 5 * 60000 ? { ...m, pending: false, error: 'The app was closed before the answer came.' } : m)));
       setRoom(r);
-      const k = await AsyncStorage.getItem(GEMINI_KEY_STORAGE);
-      if (k) { setGeminiKeyState(k); setKeySaved(true); }
+      for (const m of msgsRef.current) if (m.pending) run({ room: r, seq: m.seq }, m.id, true);
     })();
-  }, []);
+    return () => { live = false; gen.current++; };
+  }, [run, update]);
 
-  // Saves the key locally AND pushes it to CloudKit (AIKey, forceReplace by room) so the relay can
-  // read it once and cache it — later questions never resend the key.
+  const start = useCallback(async (text, att, id, seq, h) => {
+    const g = gen.current;
+    let file = {};
+    try { if (att) file = await readAttachment(att); }
+    catch (e) { if (g === gen.current) patch(id, { pending: false, error: String((e && e.message) || 'Could not read that file.') }); return; }
+    if (g === gen.current) run({ room, seq, q: text, h, ...file }, id, false);
+  }, [room, run, patch]);
+  const nextSeq = () => { lastSeq.current = Math.max(Date.now(), lastSeq.current + 1); return lastSeq.current; };
+
+  // att: { uri, mime, width, height, name }
+  const ask = useCallback((text, att) => {
+    if (!room) return false;
+    const seq = nextSeq(), h = historyFor(msgsRef.current);
+    const isImg = att && /^image\//i.test(att.mime || '');
+    update((prev) => [...prev,
+      { id: `u${seq}`, role: 'user', text, imageUri: isImg ? att.uri : null, fileName: att && !isImg ? att.name || 'File' : null },
+      { id: `a${seq}`, role: 'assistant', text: '', pending: true, stage: 'sending', seq, q: text, att: att || null }]);
+    start(text, att, `a${seq}`, seq, h);
+    return true;
+  }, [room, start, update]);
+
+  const retry = useCallback((id) => {
+    const i = msgsRef.current.findIndex((m) => m.id === id);
+    const m = msgsRef.current[i];
+    if (!m || m.pending || !room) return;
+    const seq = nextSeq();
+    patch(id, { pending: true, error: null, stage: 'sending', seq });
+    start(m.q || '', m.att, id, seq, historyFor(msgsRef.current.slice(0, Math.max(0, i - 1))));
+  }, [room, start, patch]);
+
+  const clearMessages = useCallback(() => { gen.current++; update(() => []); }, [update]);
+
+  // Optional: the user's own Gemini key, tried first for this device only.
   const saveGeminiKey = useCallback(async (key) => {
     const k = (key || '').trim();
-    if (!room) return { ok: false, error: 'Not ready yet — try again in a moment.' };
-    if (!hasNativeCK) return { ok: false, error: 'Needs the installed app (not the web preview).' };
+    if (!room) return { ok: false, error: 'Not ready yet. Try again in a moment.' };
     try {
-      await nativePut('AIKey', `aikey-${room}`, { room, key: k, ts: Date.now() });
+      await aiIo.put('AIKey', `aikey-${room}`, { room, key: k, ts: Date.now() }, 10000);
       await AsyncStorage.setItem(GEMINI_KEY_STORAGE, k);
       setGeminiKeyState(k);
-      setKeySaved(!!k);
       return { ok: true };
-    } catch (e) {
-      return { ok: false, error: String((e && e.message) || e) };
-    }
+    } catch (e) { return { ok: false, error: 'Could not reach iCloud. Check the Wi-Fi and try again.' }; }
   }, [room]);
 
-  const pollForAnswer = useCallback(async (seq, msgId) => {
-    const name = `airesp-${room}-${seq}`;
-    const deadline = Date.now() + TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, POLL_MS));
-      let recs;
-      try { recs = await nativeGet([name]); } catch (e) { continue; }
-      const rec = recs && recs[0];
-      if (!rec) continue;
-      if (Number(rec.done)) {
-        setMessages((prev) => prev.map((m) => (m.id === msgId
-          ? { ...m, pending: false, text: rec.error ? '' : (rec.text || ''), error: rec.error || null }
-          : m)));
-        return;
-      }
-    }
-    setMessages((prev) => prev.map((m) => (m.id === msgId
-      ? { ...m, pending: false, error: 'No answer after 60s — the relay may be down.' }
-      : m)));
-  }, [room]);
-
-  // ask(text, attachment?) — attachment: { uri, mime } from an image/document picker.
-  const ask = useCallback(async (text, attachment) => {
-    if (!room) return { ok: false, error: 'Not ready yet.' };
-    if (!hasNativeCK) return { ok: false, error: 'Needs the installed app (not the web preview).' };
-    if (attachment && !hasAiAsset) return { ok: false, error: 'This build can’t attach files yet — update the app.' };
-
-    const seq = Date.now() + (++seqRef.current % 1000); // monotonic-ish, unique per device
-    const userMsgId = `u${seq}`;
-    const askMsgId = `a${seq}`;
-    setMessages((prev) => [
-      ...prev,
-      { id: userMsgId, role: 'user', text, imageUri: attachment ? attachment.uri : null },
-      { id: askMsgId, role: 'assistant', text: '', pending: true },
-    ]);
-
-    try {
-      const fields = { room, seq, text: text || '', ts: Date.now(), mime: attachment ? (attachment.mime || '') : '' };
-      if (attachment) {
-        await nativePutWithAsset('AIReq', `aireq-${room}-${seq}`, fields, attachment.uri, 'file');
-      } else {
-        await nativePut('AIReq', `aireq-${room}-${seq}`, fields);
-      }
-      pollForAnswer(seq, askMsgId); // fire and forget — updates `messages` as it resolves
-      return { ok: true };
-    } catch (e) {
-      const msg = String((e && e.message) || e);
-      setMessages((prev) => prev.map((m) => (m.id === askMsgId ? { ...m, pending: false, error: msg } : m)));
-      return { ok: false, error: msg };
-    }
-  }, [room, pollForAnswer]);
-
-  const clearMessages = useCallback(() => setMessages([]), []);
-
-  return {
-    ready: !!room && hasNativeCK,
-    hasNativeCK, hasAiAsset,
-    room, geminiKey, keySaved, saveGeminiKey,
-    messages, ask, clearMessages,
-  };
+  return { ready: !!room && aiIo.ready(), loading: !room, geminiKey, saveGeminiKey, messages, ask, retry, clearMessages, busy: messages.some((m) => m.pending) };
 }
